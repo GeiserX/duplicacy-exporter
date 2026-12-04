@@ -7,6 +7,7 @@
   <a href="https://github.com/GeiserX/duplicacy-exporter/stargazers"><img src="https://img.shields.io/github/stars/GeiserX/duplicacy-exporter?style=flat-square&logo=github" alt="GitHub Stars"></a>
   <a href="https://github.com/GeiserX/duplicacy-exporter/releases"><img src="https://img.shields.io/github/v/release/GeiserX/duplicacy-exporter?style=flat-square" alt="Release"></a>
   <a href="https://github.com/GeiserX/duplicacy-exporter/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GeiserX/duplicacy-exporter?style=flat-square" alt="License"></a>
+  <a href="https://owndata.club/projects/duplicacy/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
 **duplicacy-exporter** is a Prometheus exporter for [Duplicacy](https://duplicacy.com) backups. It reads the CLI's log or receives the Web UI's report, and exposes progress and speed while a backup runs and the summary when it ends: duration, files, bytes uploaded, exit code and revision, per snapshot, storage and machine. Duplicacy on its own writes logs and sends email, so nothing tells you that last night's backup failed or that one has not run for three days; with the exporter, Prometheus alerts on both and the shipped Grafana dashboard shows every backup on every machine in one place.
