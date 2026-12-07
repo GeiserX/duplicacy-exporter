@@ -67,18 +67,17 @@ Open an [issue](https://github.com/GeiserX/duplicacy-exporter/issues) for bugs a
 
 ## Support this project
 
-**Disclosure:** The hosting links below are affiliate or referral links. If you sign up through them, the maintainer may earn a commission, and the providers listed below also give you a sign-up discount or starter credit.
+**Disclosure.** The hosting and storage links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
 
-Need a server to host duplicacy-exporter or your monitoring stack?
+- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): 20% off your first plan (code `ZETQINFOOMAB`) for a Docker-ready Linux VPS.
+- [Railway](https://railway.com?referralCode=QfZlHJ): $20 starter credit for managed Docker and Git hosting.
+- [pCloud](https://partner.pcloud.com/r/159820): encrypted cloud storage and WebDAV backup target (free 10 GB tier, lifetime and recurring plans).
 
-- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) — Docker-ready Linux VPS; 20% off your first plan.
-- [Railway](https://railway.com?referralCode=QfZlHJ) — Git and Docker container hosting; $20 starter credit.
+Full details are on the [Support this project](https://geiserx.github.io/duplicacy-exporter/support/) docs page, and all active offers are listed at [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
 
-Full hosting and support details are on the [Support this project](https://geiserx.github.io/duplicacy-exporter/support/) docs page.
+[CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that runs passive-income apps on idle machines. Earnings depend on your country, ISP and hardware, and its sign-up links are referral links that support GeiserX projects too.
 
-You can also run [CashPilot](https://github.com/GeiserX/CashPilot), my self-hosted dashboard for passive-income services (bandwidth, storage, DePIN and compute). Earnings depend on your country, ISP and hardware, and signing up for services through CashPilot's referral links supports my open-source work too.
-
-Starring the repository helps other people find it, and direct support is open on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) and [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+A star on GitHub helps other people find the project. Direct support is open on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) and [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
 ## License
 

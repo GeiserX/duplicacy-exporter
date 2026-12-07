@@ -2,18 +2,19 @@
 
 duplicacy-exporter is free, open source, and maintained by a single developer. There are three ways to support its development.
 
-**Disclosure:** The hosting links below are affiliate or referral links. If you sign up through them, the maintainer may earn a commission. The providers listed below also offer a sign-up discount or starter credit.
+**Disclosure.** The hosting and storage links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
 
-## Host it on a server
+## Host it or back up to cloud storage
 
-If you need a Linux VPS or container host to run duplicacy-exporter, Prometheus or Grafana, signing up through one of these links supports the project:
+If you need a Linux VPS, container host or encrypted cloud storage target for duplicacy-exporter and your Duplicacy backups, signing up through one of these links supports the project:
 
 | Provider | Best for | Your benefit | Link |
 |---|---|---|---|
-| **Hostinger VPS** | Docker-ready Linux VPS on NVMe storage | 20% off your first plan | [Sign up at Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) |
+| **Hostinger VPS** | Docker-ready Linux VPS on NVMe storage | 20% off your first plan (code `ZETQINFOOMAB`) | [Sign up at Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) |
 | **Railway** | Managed Docker and Git container hosting | $20 starter credit | [Sign up at Railway](https://railway.com?referralCode=QfZlHJ) |
+| **pCloud** | Encrypted cloud storage and WebDAV backup target | Free 10 GB tier, lifetime and recurring plans | [Sign up at pCloud](https://partner.pcloud.com/r/159820) |
 
-Both links are referral links. You do not need either provider to run duplicacy-exporter: it runs on any Linux, macOS or ARM machine with Python, and the published Docker image supports amd64 and 64-bit ARM (arm64) machines.
+See all affiliate offers and ways to support GeiserX on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/). You do not need any of these providers to run duplicacy-exporter: it runs on any Linux, macOS or ARM machine with Python, and the published Docker image supports amd64 and 64-bit ARM (arm64) machines.
 
 ## Earn while supporting with CashPilot
 
