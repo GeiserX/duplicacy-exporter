@@ -129,6 +129,16 @@ flowchart LR
 - The rest of the Duplicacy family (container image, cron wrapper, Home Assistant integration, MCP server) is on [Related projects](related.md).
 - To send a fix, read [Development](development.md).
 
+## Support this project
+
+**Disclosure:** The hosting links below are affiliate or referral links; the maintainer may earn a commission if you sign up through them.
+
+- Host your Docker or monitoring stack on [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) (20% off your first plan) or [Railway](https://railway.com?referralCode=QfZlHJ) ($20 starter credit).
+- Run [CashPilot](https://github.com/GeiserX/CashPilot) on an idle machine to manage passive-income services; earnings depend on your country, ISP and hardware, and its referral links support my open-source work too.
+- Star the repository or sponsor directly on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+
+Full details are on [Support this project](support.md).
+
 ## License
 
 duplicacy-exporter is released under the [GPL-3.0-or-later](https://github.com/GeiserX/duplicacy-exporter/blob/main/LICENSE) license. It is built on [prometheus_client](https://github.com/prometheus/client_python).
