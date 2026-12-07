@@ -13,7 +13,7 @@ If you need a Linux VPS or container host to run duplicacy-exporter, Prometheus 
 | **Hostinger VPS** | Docker-ready Linux VPS on NVMe storage | 20% off your first plan | [Sign up at Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) |
 | **Railway** | Managed Docker and Git container hosting | $20 starter credit | [Sign up at Railway](https://railway.com?referralCode=QfZlHJ) |
 
-Both links are referral links. You do not need either provider to run duplicacy-exporter: it runs on any Linux, macOS or ARM machine with Docker or Python.
+Both links are referral links. You do not need either provider to run duplicacy-exporter: it runs on any Linux, macOS or ARM machine with Python, and the published Docker image supports amd64 and 64-bit ARM (arm64) machines.
 
 ## Earn while supporting with CashPilot
 

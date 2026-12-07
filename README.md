@@ -74,7 +74,7 @@ Need a server to host duplicacy-exporter or your monitoring stack?
 - [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) — Docker-ready Linux VPS; 20% off your first plan.
 - [Railway](https://railway.com?referralCode=QfZlHJ) — Git and Docker container hosting; $20 starter credit.
 
-More hosting options and details are on the [Support this project](https://geiserx.github.io/duplicacy-exporter/support/) docs page.
+Full hosting and support details are on the [Support this project](https://geiserx.github.io/duplicacy-exporter/support/) docs page.
 
 You can also run [CashPilot](https://github.com/GeiserX/CashPilot), my self-hosted dashboard for passive-income services (bandwidth, storage, DePIN and compute). Earnings depend on your country, ISP and hardware, and signing up for services through CashPilot's referral links supports my open-source work too.
 
