@@ -36,7 +36,7 @@ nav = [
       { "Related projects" = "related.md" },
     ] },
   { Development = "development.md" },
-  { "Support this project" = "support.md" },
+  { "Tools & Discounts" = "tools.md" },
 ]
 
 [project.validation]
@@ -96,6 +96,7 @@ link = "https://pypi.org/project/duplicacy-exporter/"
 [project.plugins.redirects.redirect_maps]
 "installation.md" = "getting-started.md"
 "architecture.md" = "how-it-works.md"
+"support.md" = "tools.md"
 
 [project.plugins.llmstxt.sections]
 Documentation = ["*.md", "*/*.md"]
