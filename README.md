@@ -56,7 +56,7 @@ The full documentation is at [geiserx.github.io/duplicacy-exporter](https://geis
 
 - Get started: [Getting started](https://geiserx.github.io/duplicacy-exporter/getting-started/), [Usage](https://geiserx.github.io/duplicacy-exporter/usage/), [Prometheus and Grafana](https://geiserx.github.io/duplicacy-exporter/prometheus-grafana/)
 - Reference: [Configuration](https://geiserx.github.io/duplicacy-exporter/configuration/), [Metrics](https://geiserx.github.io/duplicacy-exporter/metrics/), [Webhook payload](https://geiserx.github.io/duplicacy-exporter/webhook/), [Storage poller](https://geiserx.github.io/duplicacy-exporter/storage-poller/)
-- Help: [How it works](https://geiserx.github.io/duplicacy-exporter/how-it-works/), [Troubleshooting](https://geiserx.github.io/duplicacy-exporter/troubleshooting/), [Related projects](https://geiserx.github.io/duplicacy-exporter/related/)
+- Help: [How it works](https://geiserx.github.io/duplicacy-exporter/how-it-works/), [Troubleshooting](https://geiserx.github.io/duplicacy-exporter/troubleshooting/), [Related projects](https://geiserx.github.io/duplicacy-exporter/related/), [Support this project](https://geiserx.github.io/duplicacy-exporter/support/)
 - [Development](https://geiserx.github.io/duplicacy-exporter/development/): tests, docs build, release
 
 Open an [issue](https://github.com/GeiserX/duplicacy-exporter/issues) for bugs and questions, with the exporter's log at `LOG_LEVEL=DEBUG`. Report security problems through the [security policy](https://github.com/GeiserX/duplicacy-exporter/blob/main/SECURITY.md), never in a public issue.
@@ -64,6 +64,21 @@ Open an [issue](https://github.com/GeiserX/duplicacy-exporter/issues) for bugs a
 ## Related projects
 
 [duplicacy-container](https://github.com/GeiserX/duplicacy-container) (image and Helm chart), [duplicacy-cli-cron](https://github.com/GeiserX/duplicacy-cli-cron) (scheduled CLI backups whose log this exporter reads), [duplicacy-ha](https://github.com/GeiserX/duplicacy-ha) (Home Assistant sensors from `/metrics`), [duplicacy-mcp](https://github.com/GeiserX/duplicacy-mcp) (MCP server).
+
+## Support this project
+
+**Disclosure:** The hosting links below are affiliate or referral links. If you sign up through them, the maintainer may earn a commission, and the providers listed below also give you a sign-up discount or starter credit.
+
+Need a server to host duplicacy-exporter or your monitoring stack?
+
+- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) — Docker-ready Linux VPS; 20% off your first plan.
+- [Railway](https://railway.com?referralCode=QfZlHJ) — Git and Docker container hosting; $20 starter credit.
+
+More hosting options and details are on the [Support this project](https://geiserx.github.io/duplicacy-exporter/support/) docs page.
+
+You can also run [CashPilot](https://github.com/GeiserX/CashPilot), my self-hosted dashboard for passive-income services (bandwidth, storage, DePIN and compute). Earnings depend on your country, ISP and hardware, and signing up for services through CashPilot's referral links supports my open-source work too.
+
+Starring the repository helps other people find it, and direct support is open on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) and [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
 ## License
 
