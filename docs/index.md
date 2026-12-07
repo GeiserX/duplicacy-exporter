@@ -129,9 +129,9 @@ flowchart LR
 - The rest of the Duplicacy family (container image, cron wrapper, Home Assistant integration, MCP server) is on [Related projects](related.md).
 - To send a fix, read [Development](development.md).
 
-## Support this project
+## Useful tools & discounts
 
-duplicacy-exporter is free. Hosting and storage offers, CashPilot and the direct ways to back the work are on [Support this project](support.md).
+Encrypted off-site storage for your backups, a VPS for the exporter and its monitoring stack, and uptime alerts: see [Tools & Discounts](tools.md).
 
 ## License
 
