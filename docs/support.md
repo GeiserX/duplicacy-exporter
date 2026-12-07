@@ -1,29 +1,22 @@
 # Support this project
 
-duplicacy-exporter is free, open source, and maintained by a single developer. There are three ways to support its development.
+duplicacy-exporter is free and open source, built and maintained by one developer.
 
-**Disclosure.** The hosting and storage links below are affiliate links: if you sign up through them, the maintainer may earn a commission at no extra cost to you.
+Some links below are referral links — using them supports this project at no extra cost to you.
 
-## Host it or back up to cloud storage
+## Hosting and storage
 
-If you need a Linux VPS, container host or encrypted cloud storage target for duplicacy-exporter and your Duplicacy backups, signing up through one of these links supports the project:
+- [pCloud](https://partner.pcloud.com/r/159820): encrypted cloud storage with up to 10 GB free, as an off-site target for your Duplicacy backups, reachable over WebDAV.
+- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): up to 20% off your first 12+ month plan, for a Docker-ready Linux VPS to run the exporter and your monitoring stack.
 
-| Provider | Best for | Your benefit | Link |
-|---|---|---|---|
-| **Hostinger VPS** | Docker-ready Linux VPS on NVMe storage | 20% off your first plan (code `ZETQINFOOMAB`) | [Sign up at Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) |
-| **Railway** | Managed Docker deployments from GitHub | $20 starter credit | [Sign up at Railway](https://railway.com?referralCode=QfZlHJ) |
-| **pCloud** | Encrypted cloud storage and WebDAV backup target | Up to 10 GB free, lifetime and recurring plans | [Sign up at pCloud](https://partner.pcloud.com/r/159820) |
+More offers are on the [referrals hub](https://geiserx.github.io/referrals/).
 
-See all affiliate offers and ways to support GeiserX on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/). You do not need any of these providers to run duplicacy-exporter: it runs on any Linux, macOS or ARM machine with Python 3.10 or newer, and the published Docker image supports amd64 and 64-bit ARM (arm64) machines.
+## CashPilot
 
-## Earn while supporting with CashPilot
-
-[CashPilot](https://github.com/GeiserX/CashPilot) is my self-hosted dashboard that runs and tracks passive-income services (bandwidth sharing, storage, DePIN and compute) on your own hardware.
-
-- **For you:** it lets you monitor what your machines earn in one dashboard. Actual earnings depend on your country, ISP and hardware, and residential-only services do not pay on datacenter IPs.
-- **For this project:** CashPilot's catalog and Sign Up buttons use referral links, so signing up for services through CashPilot supports my open-source projects too.
+[CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that runs passive-income apps on hardware you already have and shows what each one earns. Earnings depend on your country, your ISP and your hardware, and for many setups they are small.
 
 ## Direct support
 
-- Star [GeiserX/duplicacy-exporter](https://github.com/GeiserX/duplicacy-exporter) on GitHub to help other users find it.
-- Sponsor development directly on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+- A star on [GitHub](https://github.com/GeiserX/duplicacy-exporter) helps other people find the project.
+- [GitHub Sponsors](https://github.com/sponsors/geiserx)
+- [Buy Me a Coffee](https://www.buymeacoffee.com/geiser)
