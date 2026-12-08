@@ -69,6 +69,7 @@ Open an [issue](https://github.com/GeiserX/duplicacy-exporter/issues) for bugs a
 
 If you are monitoring off-site backups, these tools and discounts pair well with duplicacy-exporter:
 
+- **[Unraid](https://unraid.net/pricing?via=b4de8c)** — NAS and Docker/VM OS for running the exporter and your Prometheus and Grafana stack on your own homelab server; the exporter installs from the Community Applications tab via `GeiserX/docker-templates`.
 - **[pCloud](https://partner.pcloud.com/r/159820)** — encrypted cloud storage with lifetime plans, an off-site target for your Duplicacy backups over WebDAV.
 - **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Docker-ready Linux VPS to run the exporter and your Prometheus and Grafana stack; **up to 20% off** your first 12+ month plan (new customers, code `ZETQINFOOMAB`).
 - **[Better Stack](https://betterstack.com/?ref=b-kcns)** — uptime monitoring, alerts and status pages next to your backup metrics.
