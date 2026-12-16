@@ -21,7 +21,6 @@ from duplicacy_exporter import (
     _load_storage_host_map,
     _load_poller_repositories,
     _load_last_timestamp,
-    _save_last_timestamp,
     _parse_size,
     _parse_speed,
     _parse_duration,
@@ -1825,7 +1824,7 @@ class TestMain:
 
 
 # =========================================================================
-# _load_last_timestamp / _save_last_timestamp
+# _load_last_timestamp (legacy cursor migration)
 # =========================================================================
 
 class TestTimestampPersistence:
@@ -1845,17 +1844,11 @@ class TestTimestampPersistence:
         with patch("duplicacy_exporter.TIMESTAMP_FILE", str(ts_file)):
             assert _load_last_timestamp() == 0.0
 
-    def test_save_writes_timestamp(self, tmp_path):
+    def test_load_ignores_non_finite(self, tmp_path):
         ts_file = tmp_path / "ts"
+        ts_file.write_text("nan\n")
         with patch("duplicacy_exporter.TIMESTAMP_FILE", str(ts_file)):
-            _save_last_timestamp(9876543210.654321)
-        content = ts_file.read_text().strip()
-        assert float(content) == pytest.approx(9876543210.654321)
-
-    def test_save_handles_oserror(self, tmp_path):
-        """OSError during save is caught and logged, not raised."""
-        with patch("duplicacy_exporter.TIMESTAMP_FILE", "/nonexistent/dir/ts"):
-            _save_last_timestamp(123.0)  # should not raise
+            assert _load_last_timestamp() == 0.0
 
 
 # =========================================================================
@@ -1934,7 +1927,6 @@ class TestTailDockerLogsMocked:
 
         patches = [
             patch("duplicacy_exporter._load_last_timestamp", return_value=last_ts),
-            patch("duplicacy_exporter._save_last_timestamp"),
             patch("socket.socket"),
             patch("http.client.HTTPConnection.request", fake_request),
             patch("http.client.HTTPConnection.getresponse", fake_getresponse),
@@ -2028,37 +2020,15 @@ class TestTailDockerLogsMocked:
 
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     @patch("duplicacy_exporter.REPLAY_HOURS", 1)
-    def test_saves_timestamp_on_new_lines(self):
-        """New log lines with timestamps trigger _save_last_timestamp."""
+    def test_advances_cursor_on_new_lines(self):
+        """New timestamped lines advance the in-memory cursor (saved with the
+        metrics in one checkpoint, never in a file of its own)."""
         state = BackupState()
 
         line = b"2024-03-15T10:30:00.100000000Z some log line\n"
-        frames = _make_docker_frame(1, line)
+        self._run_tail(state, "test-container", _make_docker_frame(1, line))
 
-        saved = []
-        call_count = 0
-
-        def fake_request(self_conn, *args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count > 1:
-                raise ConnectionError("stop-after-one-iteration")
-
-        resp = _FakeDockerResponse(frames)
-
-        with patch("duplicacy_exporter._load_last_timestamp", return_value=0.0), \
-             patch("duplicacy_exporter._save_last_timestamp", side_effect=lambda ts: saved.append(ts)), \
-             patch("socket.socket"), \
-             patch("http.client.HTTPConnection.request", fake_request), \
-             patch("http.client.HTTPConnection.getresponse", lambda *a, **k: resp), \
-             patch("time.sleep", side_effect=KeyboardInterrupt("stop")):
-            try:
-                tail_docker_logs(state, "test-container")
-            except KeyboardInterrupt:
-                pass
-
-        assert len(saved) > 0
-        assert saved[0] > 0
+        assert state.cursor_ns == 1710498600_100000000
 
 
 # =========================================================================

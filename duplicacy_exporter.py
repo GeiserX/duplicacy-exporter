@@ -17,8 +17,11 @@ longer leaves Home Assistant sensors unavailable until the next backup runs
 (issue duplicacy-ha#12).
 """
 
+import contextlib
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -58,12 +61,16 @@ MACHINE_NAME = os.getenv("MACHINE_NAME", "")
 SNAPSHOT_ID = os.getenv("SNAPSHOT_ID", "")
 TAILSCALE_DOMAIN = os.getenv("TAILSCALE_DOMAIN", "")
 REPLAY_HOURS = int(os.getenv("REPLAY_HOURS", "25"))
-# Co-located with STATE_FILE under /data on purpose: the log_tail replay-skip
-# guard (this timestamp) and the restored cumulative counters must share the same
-# durability boundary, otherwise a container re-create that keeps /data but drops
-# /tmp would replay already-counted log lines on top of restored totals.
+# Legacy Docker log cursor (before the single checkpoint). Read once to seed the
+# cursor when STATE_FILE has none; the cursor now lives in STATE_FILE, written
+# in the same atomic checkpoint as the counters it produced.
 TIMESTAMP_FILE = os.getenv("TIMESTAMP_FILE", "/data/duplicacy_exporter_last_ts")
 MAX_LOG_BUFFER = int(os.getenv("MAX_LOG_BUFFER", str(1024 * 1024)))  # 1 MB
+# On a Docker reconnect, ask for this many seconds before the saved cursor and
+# drop what was already parsed, so no line at the boundary is lost or doubled.
+DOCKER_RESUME_OVERLAP = int(os.getenv("DOCKER_RESUME_OVERLAP", "5"))
+# How long shutdown waits for each worker thread before the final state write.
+SHUTDOWN_TIMEOUT = float(os.getenv("SHUTDOWN_TIMEOUT", "5"))
 
 # --- Optional storage poller (opt-in, off by default) ---------------------
 # The Duplicacy Web UI webhook cannot carry storage size or revision counts.
@@ -405,6 +412,75 @@ PERSISTED_METRICS = {
 }
 
 
+CHECKPOINT_SCHEMA = 2
+
+
+class CheckpointError(ValueError):
+    """The checkpoint file is structurally invalid and must not be applied."""
+
+
+class StopSignal(threading.Event):
+    """A stop event that also runs registered closers when it is set.
+
+    A worker blocked in a socket read cannot poll an event, so it registers a
+    closer that shuts its socket; ``set()`` then unblocks it at once.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._closers = {}
+        self._closers_lock = threading.Lock()
+
+    def on_stop(self, key, closer):
+        with self._closers_lock:
+            self._closers[key] = closer
+        if self.is_set():
+            self._run(closer)
+
+    def forget(self, key):
+        with self._closers_lock:
+            self._closers.pop(key, None)
+
+    def set(self):
+        super().set()
+        with self._closers_lock:
+            closers = list(self._closers.values())
+        for closer in closers:
+            self._run(closer)
+
+    @staticmethod
+    def _run(closer):
+        try:
+            closer()
+        except Exception as exc:  # noqa: BLE001 - shutdown must go on
+            logger.debug("Stop closer failed: %s", exc)
+
+
+def _pause(stop: threading.Event, seconds: float):
+    """Sleep up to ``seconds``, returning early once ``stop`` is set."""
+    # Counted in steps, not against a clock, so a patched ``time.sleep``
+    # (tests) shortens the pause the same way it shortens a plain sleep.
+    left = seconds
+    while left > 0 and not stop.is_set():
+        step = min(0.5, left)
+        time.sleep(step)
+        left -= step
+
+
+def _fsync_directory(directory: str):
+    """Make a rename durable. Best effort: not every platform allows it."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 class MetricsPersistence:
     """Snapshots durable metric values to disk and restores them on startup.
 
@@ -412,18 +488,28 @@ class MetricsPersistence:
     drops them and HA sensors read nothing until the next backup reports
     (issue duplicacy-ha#12). This keeps the last values across restarts.
 
-    ``save()`` writes only when the snapshot actually changed (cheap when idle)
-    and is atomic (temp file + ``os.replace``). An I/O failure logs one
-    actionable line and is retried on the next cycle, so a transient error
-    (a full disk) does not freeze the state file for the rest of the process
-    while the log_tail timestamp file keeps advancing. Never raises.
+    The file is one JSON checkpoint (``schema`` 2): the metric values plus,
+    when a :class:`BackupState` is attached, the Docker log cursor, the parser
+    contexts and the webhook delivery history. All of it is captured under the
+    state lock, so the cursor always matches the counters it produced: a
+    restart replays exactly the lines whose effect was not saved.
+
+    ``save()`` writes only when the checkpoint changed (cheap when idle) and is
+    atomic and durable (temp file, ``fsync``, ``os.replace``, directory
+    ``fsync``). Non-finite values are never written. An I/O failure logs one
+    actionable line and is retried on the next cycle, so a transient error (a
+    full disk) does not freeze the file for the rest of the process. Never
+    raises.
     """
 
-    def __init__(self, path, registry, metrics, interval=PERSIST_INTERVAL):
+    def __init__(self, path, registry, metrics, interval=PERSIST_INTERVAL,
+                 state=None, stop_event=None):
         self.path = path
         self.registry = registry
         self.metrics = metrics  # registry-name -> metric object
         self.interval = interval
+        self.state = state
+        self.stop_event = stop_event or threading.Event()
         self._last_serialized = None
         self._failing = False  # inside a streak of failed writes
         self._stopped = False  # ends run_forever (tests, shutdown)
@@ -439,6 +525,8 @@ class MetricsPersistence:
                 # ``_created`` samples are timestamps, not values -- skip them.
                 if sample.name.endswith("_created"):
                     continue
+                if not math.isfinite(sample.value):
+                    continue
                 records.append({
                     "name": metric.name,
                     "labels": dict(sample.labels),
@@ -446,10 +534,19 @@ class MetricsPersistence:
                 })
         return records
 
+    def checkpoint(self) -> dict:
+        """The whole checkpoint document, captured consistently."""
+        lock = self.state.lock if self.state is not None else contextlib.nullcontext()
+        with lock:
+            doc = {"schema": CHECKPOINT_SCHEMA, "metrics": self.snapshot()}
+            if self.state is not None:
+                doc.update(self.state.checkpoint_state())
+        return doc
+
     def save(self) -> bool:
-        """Atomically persist the snapshot if it changed. Never raises."""
+        """Atomically persist the checkpoint if it changed. Never raises."""
         try:
-            serialized = json.dumps(self.snapshot(), sort_keys=True)
+            serialized = json.dumps(self.checkpoint(), sort_keys=True, allow_nan=False)
             with self._lock:
                 if serialized == self._last_serialized:
                     return False
@@ -459,6 +556,8 @@ class MetricsPersistence:
                 try:
                     with os.fdopen(fd, "w") as handle:
                         handle.write(serialized)
+                        handle.flush()
+                        os.fsync(handle.fileno())
                     os.replace(tmp, self.path)
                 finally:
                     if os.path.exists(tmp):
@@ -466,12 +565,13 @@ class MetricsPersistence:
                             os.unlink(tmp)
                         except OSError:
                             pass
+                _fsync_directory(directory)
                 self._last_serialized = serialized
             if self._failing:
                 self._failing = False
                 logger.info("Metric persistence recovered: %s written again", self.path)
             return True
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not self._failing:
                 self._failing = True
                 logger.warning(
@@ -480,19 +580,49 @@ class MetricsPersistence:
                     self.path, exc, self.interval)
             return False
 
+    @staticmethod
+    def _validate(doc) -> tuple:
+        """Split a loaded checkpoint into (metric records, state part).
+
+        Accepts the legacy schema-1 file (a bare list of records). Raises
+        :class:`CheckpointError` on anything structurally wrong, so a damaged
+        file is ignored as a whole and never half-applied.
+        """
+        if isinstance(doc, list):
+            return doc, None
+        if not isinstance(doc, dict):
+            raise CheckpointError("not a JSON object or list")
+        schema = doc.get("schema")
+        if isinstance(schema, bool) or not isinstance(schema, int):
+            raise CheckpointError("missing or non-integer schema version")
+        if schema != CHECKPOINT_SCHEMA:
+            raise CheckpointError(
+                f"schema {schema} is not supported (this build reads {CHECKPOINT_SCHEMA})")
+        records = doc.get("metrics")
+        if not isinstance(records, list):
+            raise CheckpointError("'metrics' is not a list")
+        return records, doc
+
     def restore(self) -> int:
         """Load and re-apply persisted values. Call ONCE before metrics update."""
         try:
             with open(self.path) as handle:
-                records = json.load(handle)
+                doc = json.load(handle)
         except FileNotFoundError:
             logger.info("No persisted metric state at %s (first run)", self.path)
             return 0
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             logger.warning("Ignoring unreadable metric state %s: %s", self.path, exc)
             return 0
-        if not isinstance(records, list):
-            logger.warning("Metric state %s is not a list; ignoring", self.path)
+        try:
+            records, state_part = self._validate(doc)
+            if self.state is not None and state_part is not None:
+                # Validate the state part fully before touching any metric.
+                apply_state = self.state.prepare_checkpoint_state(state_part)
+            else:
+                apply_state = None
+        except CheckpointError as exc:
+            logger.warning("Ignoring metric state %s: %s", self.path, exc)
             return 0
 
         restored = 0
@@ -501,7 +631,9 @@ class MetricsPersistence:
                 name = record["name"]
                 labels = record.get("labels") or {}
                 value = float(record["value"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if not math.isfinite(value) or not isinstance(labels, dict):
                 continue
             metric = self.metrics.get(name)
             if metric is None:
@@ -517,6 +649,8 @@ class MetricsPersistence:
                 restored += 1
             except (ValueError, TypeError) as exc:
                 logger.warning("Could not restore %s%s: %s", name, labels, exc)
+        if apply_state is not None:
+            apply_state()
         logger.info("Restored %d persisted metric series from %s", restored, self.path)
         return restored
 
@@ -524,8 +658,10 @@ class MetricsPersistence:
         """Background loop: persist changed state every ``interval`` seconds."""
         logger.info("Metric persistence active: %s (every %ds)",
                     self.path, self.interval)
-        while not self._stopped:
-            time.sleep(self.interval)
+        while not self._stopped and not self.stop_event.is_set():
+            _pause(self.stop_event, self.interval)
+            if self.stop_event.is_set():
+                break  # the final write happens in main() after the workers stop
             self.save()
 
 
@@ -677,6 +813,8 @@ def _parse_duration(days: str, hours: str, minutes: str, seconds: str) -> float:
 RE_RUN_TAG = re.compile(r"^\[run[:=](?P<run>[A-Za-z0-9_.:@/-]{1,128})\]\s*")
 # Upper bound on live run contexts; the least recently used finished one goes.
 MAX_RUN_CONTEXTS = 64
+# Upper bound on line hashes kept for the newest Docker timestamp.
+MAX_CURSOR_SEEN = 1024
 _META_RUN_KEYS = ("run_id", "run")
 
 
@@ -792,6 +930,98 @@ class BackupState:
         self.contexts = {"": RunContext("", MACHINE_NAME, SNAPSHOT_ID)}
         self._use_seq = 0
         self._log_time = 0.0
+        # Docker log cursor: the newest line timestamp parsed (integer ns) and
+        # the hashes of the lines parsed at exactly that timestamp.
+        self.cursor_ns = 0
+        self.cursor_seen = set()
+
+    # -- Docker cursor -------------------------------------------------------
+
+    def process_docker_line(self, raw_line: str) -> bool:
+        """Parse one timestamped Docker log line unless it was already parsed.
+
+        Lines older than the cursor are dropped; a line at exactly the cursor
+        timestamp is dropped when its hash was seen. This makes a reconnect that
+        overlaps already-read log idempotent. Returns True if the line was used.
+        """
+        ts_ns, line = _parse_docker_timestamp_ns(raw_line)
+        with self.lock:
+            if ts_ns:
+                digest = hashlib.blake2b(line.encode("utf-8", "replace"),
+                                         digest_size=8).hexdigest()
+                if ts_ns < self.cursor_ns:
+                    return False
+                if ts_ns == self.cursor_ns and digest in self.cursor_seen:
+                    return False
+            self.process_line(line, log_time=ts_ns / 1_000_000_000 if ts_ns else 0.0)
+            if ts_ns:
+                if ts_ns > self.cursor_ns:
+                    self.cursor_ns = ts_ns
+                    self.cursor_seen = {digest}
+                elif len(self.cursor_seen) < MAX_CURSOR_SEEN:
+                    self.cursor_seen.add(digest)
+            return True
+
+    # -- checkpoint ----------------------------------------------------------
+
+    def checkpoint_state(self) -> dict:
+        """Parser state for the checkpoint. Call with ``self.lock`` held."""
+        return {
+            "cursor": {"docker_ns": self.cursor_ns,
+                       "seen": sorted(self.cursor_seen)},
+            "contexts": [ctx.to_dict() for ctx in self.contexts.values()],
+        }
+
+    def prepare_checkpoint_state(self, doc: dict):
+        """Validate the state part of a checkpoint; return a function applying it.
+
+        Raises :class:`CheckpointError` when it is malformed, before anything
+        changes. Missing parts (an older checkpoint) are left at their defaults.
+        """
+        cursor_ns, seen = 0, set()
+        cursor = doc.get("cursor")
+        if cursor is not None:
+            if not isinstance(cursor, dict):
+                raise CheckpointError("'cursor' is not an object")
+            cursor_ns = cursor.get("docker_ns", 0)
+            if isinstance(cursor_ns, bool) or not isinstance(cursor_ns, int) or cursor_ns < 0:
+                raise CheckpointError("'cursor.docker_ns' is not a non-negative integer")
+            raw_seen = cursor.get("seen", [])
+            if (not isinstance(raw_seen, list) or len(raw_seen) > MAX_CURSOR_SEEN
+                    or not all(isinstance(h, str) for h in raw_seen)):
+                raise CheckpointError("'cursor.seen' is malformed")
+            seen = set(raw_seen)
+        contexts = None
+        raw_contexts = doc.get("contexts")
+        if raw_contexts is not None:
+            if not isinstance(raw_contexts, list) or len(raw_contexts) > MAX_RUN_CONTEXTS + 1:
+                raise CheckpointError("'contexts' is malformed")
+            contexts = {}
+            try:
+                for raw in raw_contexts:
+                    ctx = RunContext.from_dict(raw)
+                    contexts[ctx.run_id] = ctx
+            except ValueError as exc:
+                raise CheckpointError(str(exc)) from exc
+            for ctx in contexts.values():
+                # The environment wins over a saved label: a MACHINE_NAME or
+                # SNAPSHOT_ID set since the last run must take effect.
+                if MACHINE_NAME:
+                    ctx.machine = MACHINE_NAME
+                if SNAPSHOT_ID and not ctx.snapshot:
+                    ctx.snapshot = SNAPSHOT_ID
+            contexts.setdefault("", RunContext("", MACHINE_NAME, SNAPSHOT_ID))
+
+        def apply():
+            with self.lock:
+                self.cursor_ns = cursor_ns
+                self.cursor_seen = seen
+                if contexts is not None:
+                    self.contexts = contexts
+            if cursor_ns:
+                logger.info("Restored Docker log cursor %d ns", cursor_ns)
+
+        return apply
 
     # -- context bookkeeping -------------------------------------------------
 
@@ -1253,10 +1483,12 @@ class StoragePoller:
     ``duplicacy_poller_errors_total`` and is logged; the loop never raises out.
     """
 
-    def __init__(self, repositories: list, interval: int = POLLER_INTERVAL):
+    def __init__(self, repositories: list, interval: int = POLLER_INTERVAL,
+                 stop_event=None):
         self.repositories = repositories
         self.interval = interval
         self.machine = MACHINE_NAME or socket.gethostname()
+        self.stop_event = stop_event or threading.Event()
 
     def _poll_repository(self, repo: dict):
         """Run list + check for one repo and set its metrics. Raises on failure."""
@@ -1314,9 +1546,9 @@ class StoragePoller:
                     len(self.repositories),
                     "y" if len(self.repositories) == 1 else "ies",
                     self.interval)
-        while True:
+        while not self.stop_event.is_set():
             self.run_once()
-            time.sleep(self.interval)
+            _pause(self.stop_event, self.interval)
 
 
 # ---------------------------------------------------------------------------
@@ -1371,27 +1603,41 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def _load_last_timestamp() -> float:
-    """Load the last-seen log timestamp from the persistence file."""
+    """Read the pre-checkpoint ``TIMESTAMP_FILE`` (migration only).
+
+    Versions before the single checkpoint kept the Docker cursor in its own
+    file. It is read once, when the checkpoint has no cursor yet, and never
+    written again: the cursor now lives in ``STATE_FILE`` with the counters.
+    """
     try:
         with open(TIMESTAMP_FILE, "r") as f:
-            return float(f.read().strip())
-    except (FileNotFoundError, ValueError):
+            value = float(f.read().strip())
+    except (OSError, ValueError):
         return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
 
 
-def _save_last_timestamp(ts: float):
-    """Persist the last-seen log timestamp to disk."""
-    try:
-        with open(TIMESTAMP_FILE, "w") as f:
-            f.write(f"{ts:.6f}\n")
-    except OSError as exc:
-        logger.warning("Could not persist last timestamp: %s", exc)
+def _docker_since(state: BackupState, now: float) -> int:
+    """The ``since`` for a Docker logs request.
+
+    With a cursor: a few seconds before it (the overlap is deduplicated by
+    :meth:`BackupState.process_docker_line`), but never further back than
+    ``REPLAY_HOURS``. Without one: the full ``REPLAY_HOURS`` replay.
+    """
+    floor = int(now) - REPLAY_HOURS * 3600
+    with state.lock:
+        cursor_ns = state.cursor_ns
+    if not cursor_ns:
+        return floor
+    return max(floor, cursor_ns // 1_000_000_000 - DOCKER_RESUME_OVERLAP)
 
 
-def tail_docker_logs(state: BackupState, container_name: str):
+def tail_docker_logs(state: BackupState, container_name: str, stop_event=None):
     """Tail Docker container logs via the Docker Engine API over Unix socket."""
     import http.client
     import socket as _socket
+
+    stop = stop_event if stop_event is not None else StopSignal()
 
     class _UnixConn(http.client.HTTPConnection):
         def __init__(self, sock_path):
@@ -1402,18 +1648,38 @@ def tail_docker_logs(state: BackupState, container_name: str):
             self.sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
             self.sock.connect(self._sock_path)
 
+    def _abort(conn):
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     sock_path = os.getenv("DOCKER_HOST", "/var/run/docker.sock")
     logger.info("Tailing logs from container %s via %s", container_name, sock_path)
 
-    last_ts = _load_last_timestamp()
-    since = int(time.time()) - (REPLAY_HOURS * 3600)
-    if last_ts > 0:
-        logger.info("Resuming from persisted timestamp %.6f (skipping already-counted entries)", last_ts)
-    logger.info("Replaying logs from last %dh (since %d)", REPLAY_HOURS, since)
+    with state.lock:
+        if not state.cursor_ns:
+            legacy = _load_last_timestamp()
+            if legacy > 0:
+                # The old file held microseconds; everything up to the end of
+                # that microsecond was already counted.
+                state.cursor_ns = int(round(legacy * 1_000_000)) * 1000 + 999
+                state.cursor_seen = set()
+        cursor_ns = state.cursor_ns
+    if cursor_ns:
+        logger.info("Resuming from log cursor %d ns (skipping already-counted entries)",
+                    cursor_ns)
+    else:
+        logger.info("Replaying logs from last %dh", REPLAY_HOURS)
 
-    while True:
+    while not stop.is_set():
+        conn = None
         try:
+            since = _docker_since(state, time.time())
             conn = _UnixConn(sock_path)
+            stop.on_stop("docker-logs", lambda c=conn: _abort(c))
             conn.request(
                 "GET",
                 f"/containers/{container_name}/logs"
@@ -1425,7 +1691,7 @@ def tail_docker_logs(state: BackupState, container_name: str):
                 raise RuntimeError(f"Docker API {resp.status}: {body}")
 
             buf = b""
-            while True:
+            while not stop.is_set():
                 chunk = resp.read1(4096)
                 if not chunk:
                     break
@@ -1446,27 +1712,34 @@ def tail_docker_logs(state: BackupState, container_name: str):
                     buf = buf[total:]
                     for subline in payload.rstrip("\n").split("\n"):
                         if subline:
-                            log_ts, clean_line = _parse_docker_timestamp(subline)
-                            # H9: skip entries already counted before restart
-                            if last_ts > 0 and log_ts > 0 and log_ts <= last_ts:
-                                continue
-                            state.process_line(clean_line, log_time=log_ts)
-                            if log_ts > 0:
-                                last_ts = log_ts
-                                _save_last_timestamp(last_ts)
+                            state.process_docker_line(subline)
 
-            since = int(time.time())
+            if stop.is_set():
+                break
+            # The stream ended (container stopped or restarted). Reconnect from
+            # the cursor after a short pause instead of spinning.
+            _pause(stop, 1)
         except Exception as exc:
+            if stop.is_set():
+                break
             logger.warning("Docker log tail error (will retry in 10s): %s", exc)
-            time.sleep(10)
-            since = int(time.time()) - 60
+            _pause(stop, 10)
+        finally:
+            stop.forget("docker-logs")
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+    logger.info("Docker log tailer stopped")
 
 
 # ---------------------------------------------------------------------------
 # Log tail mode: Log file
 # ---------------------------------------------------------------------------
 
-def tail_log_file(state: BackupState, file_path: str):
+def tail_log_file(state: BackupState, file_path: str, stop_event=None):
+    stop = stop_event if stop_event is not None else threading.Event()
     logger.info("Tailing log file: %s", file_path)
     # Where the next open starts reading. None means the end of the file: on
     # the first open we skip history. After a truncation, a rotation or a
@@ -1488,7 +1761,7 @@ def tail_log_file(state: BackupState, file_path: str):
             state.process_line(pending)
             pending = ""
 
-    while True:
+    while not stop.is_set():
         try:
             with open(file_path, "r") as f:
                 if resume_at is None:
@@ -1501,6 +1774,9 @@ def tail_log_file(state: BackupState, file_path: str):
                     if line:
                         feed(line)
                         continue
+                    if stop.is_set():
+                        flush()
+                        return
                     time.sleep(0.5)
                     try:
                         st = os.stat(file_path)
@@ -1551,11 +1827,12 @@ def tail_log_file(state: BackupState, file_path: str):
             # Whatever appears at the path later is unread content.
             resume_at = 0
             logger.warning("Log file %s not found, retrying in 10s...", file_path)
-            time.sleep(10)
+            _pause(stop, 10)
         except Exception as exc:
             flush()
             logger.warning("Log file tail error (retrying in 10s): %s", exc)
-            time.sleep(10)
+            _pause(stop, 10)
+    flush()
 
 
 # ---------------------------------------------------------------------------
@@ -1574,40 +1851,48 @@ def main():
         )
 
     state = BackupState()
+    stop = StopSignal()
+    workers = []
 
     # Reload durable metric state BEFORE any thread updates metrics, so /metrics
     # serves the last values immediately on restart (issue duplicacy-ha#12).
+    # The same checkpoint restores the Docker cursor and the parser contexts.
     persistence = None
+    persist_thread = None
     if PERSIST_ENABLED:
         persistence = MetricsPersistence(
-            STATE_FILE, registry, PERSISTED_METRICS, PERSIST_INTERVAL)
+            STATE_FILE, registry, PERSISTED_METRICS, PERSIST_INTERVAL,
+            state=state, stop_event=stop)
         persistence.restore()
         persistence.save()  # write initial state + surface any write error early
         # Always run the loop: a failed write is retried, never given up on.
-        threading.Thread(target=persistence.run_forever, daemon=True).start()
+        persist_thread = threading.Thread(target=persistence.run_forever, daemon=True)
+        persist_thread.start()
 
     if MODE == "log_tail":
         if LOG_FILE:
             tailer = threading.Thread(
-                target=tail_log_file, args=(state, LOG_FILE), daemon=True
+                target=tail_log_file, args=(state, LOG_FILE, stop), daemon=True
             )
         else:
             tailer = threading.Thread(
                 target=tail_docker_logs,
-                args=(state, DOCKER_CONTAINER_NAME),
+                args=(state, DOCKER_CONTAINER_NAME, stop),
                 daemon=True,
             )
         tailer.start()
+        workers.append(tailer)
         logger.info("Log tailer thread started")
 
     if POLLER_ENABLED:
         repositories = _load_poller_repositories()
         if repositories:
-            poller = StoragePoller(repositories, POLLER_INTERVAL)
+            poller = StoragePoller(repositories, POLLER_INTERVAL, stop_event=stop)
             poller_thread = threading.Thread(
                 target=poller.run_forever, daemon=True
             )
             poller_thread.start()
+            workers.append(poller_thread)
             logger.info("Storage poller thread started")
         else:
             logger.warning(
@@ -1632,10 +1917,30 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down...")
-        if persistence is not None:
-            persistence.save()
-        server.shutdown()
+    finally:
+        _shutdown(stop, workers, persistence, persist_thread)
+        server.server_close()
 
+
+def _shutdown(stop, workers, persistence, persist_thread):
+    """Stop the workers first, then write the final checkpoint.
+
+    A worker that still parsed lines after the final write would leave the
+    counters and the cursor on disk behind what it counted. Each write is
+    consistent anyway (it is taken under the state lock), so a worker stuck
+    past ``SHUTDOWN_TIMEOUT`` (a poller inside a long ``duplicacy check``)
+    only delays nothing: it is left to die with the process.
+    """
+    stop.set()
+    for worker in workers:
+        worker.join(SHUTDOWN_TIMEOUT)
+        if worker.is_alive() is True:
+            logger.warning("Worker %s did not stop within %.0fs",
+                           getattr(worker, "name", worker), SHUTDOWN_TIMEOUT)
+    if persist_thread is not None:
+        persist_thread.join(SHUTDOWN_TIMEOUT)
+    if persistence is not None:
+        persistence.save()
 
 if __name__ == "__main__":
     main()
