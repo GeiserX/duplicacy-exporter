@@ -669,6 +669,102 @@ def _parse_duration(days: str, hours: str, minutes: str, seconds: str) -> float:
 # Backup state tracker
 # ---------------------------------------------------------------------------
 
+# Optional structured run id at the start of a line, e.g. a wrapper that pipes
+# each duplicacy process through ``sed "s/^/[run:$RUN_ID] /"``. Lines that carry
+# one are parsed in their own context, so two backups that write to one log at
+# the same time never mix their revision, stats or skip counts. Untagged lines
+# share the default context, which behaves exactly as before.
+RE_RUN_TAG = re.compile(r"^\[run[:=](?P<run>[A-Za-z0-9_.:@/-]{1,128})\]\s*")
+# Upper bound on live run contexts; the least recently used finished one goes.
+MAX_RUN_CONTEXTS = 64
+_META_RUN_KEYS = ("run_id", "run")
+
+
+class RunContext:
+    """Parser state for one backup/prune stream (one run id, or the default).
+
+    ``completed_labels`` freezes the labels of the backup whose completion line
+    was seen last. Duplicacy prints the statistics and the "not included" line
+    AFTER the completion line, so they are attributed to that backup even when
+    another section has started in between.
+    """
+
+    FIELDS = ("machine", "snapshot", "storage_target", "in_backup", "in_prune",
+              "uploaded", "skipped", "completed_labels")
+
+    def __init__(self, run_id: str = "", machine: str = "", snapshot: str = ""):
+        self.run_id = run_id
+        self.machine = machine
+        self.snapshot = snapshot
+        self.storage_target = ""
+        self.in_backup = False
+        self.in_prune = False
+        self.uploaded = 0
+        self.skipped = 0
+        self.completed_labels = None  # tuple | None
+        self.last_used = 0
+
+    def backup_labels(self) -> tuple | None:
+        if not self.snapshot or not self.storage_target or not self.machine:
+            return None
+        return (self.snapshot, self.storage_target, self.machine)
+
+    def prune_labels(self) -> tuple | None:
+        if not self.storage_target or not self.machine:
+            return None
+        return (self.storage_target, self.machine)
+
+    def summary_labels(self) -> tuple | None:
+        """Labels for post-completion lines (stats, skipped entries)."""
+        return self.completed_labels or self.backup_labels()
+
+    def to_dict(self) -> dict:
+        data = {name: getattr(self, name) for name in self.FIELDS}
+        data["completed_labels"] = (
+            list(self.completed_labels) if self.completed_labels else None)
+        data["run_id"] = self.run_id
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RunContext":
+        """Rebuild a context from :meth:`to_dict`. Raises on a malformed record."""
+        if not isinstance(data, dict):
+            raise ValueError("context is not an object")
+        ctx = cls(str(data.get("run_id", "")))
+        for name in ("machine", "snapshot", "storage_target"):
+            value = data.get(name, "")
+            if not isinstance(value, str):
+                raise ValueError(f"context field {name} is not a string")
+            setattr(ctx, name, value)
+        for name in ("in_backup", "in_prune"):
+            value = data.get(name, False)
+            if not isinstance(value, bool):
+                raise ValueError(f"context field {name} is not a boolean")
+            setattr(ctx, name, value)
+        for name in ("uploaded", "skipped"):
+            value = data.get(name, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"context field {name} is not a count")
+            setattr(ctx, name, value)
+        labels = data.get("completed_labels")
+        if labels is not None:
+            if (not isinstance(labels, list) or len(labels) != len(BACKUP_LABELS)
+                    or not all(isinstance(v, str) and v for v in labels)):
+                raise ValueError("context completed_labels is malformed")
+            ctx.completed_labels = tuple(labels)
+        return ctx
+
+
+def _default_context_property(field):
+    def getter(self):
+        return getattr(self.contexts[""], field)
+
+    def setter(self, value):
+        setattr(self.contexts[""], field, value)
+
+    return property(getter, setter)
+
+
 class BackupState:
     """Tracks backup/prune state across log lines with correct label resolution.
 
@@ -676,53 +772,79 @@ class BackupState:
     the "Storage set to" line (storage_target) have been parsed, preventing
     the label-drift problem where stale values from previous sections leaked
     into new metric series.
+
+    State is kept per run context (see :data:`RE_RUN_TAG`): untagged lines use
+    the default context, and each ``[run:<id>]`` gets its own. The attributes
+    ``current_snapshot``, ``current_storage_target``, ``in_backup`` and so on
+    read and write the default context.
     """
 
+    machine = _default_context_property("machine")
+    current_snapshot = _default_context_property("snapshot")
+    current_storage_target = _default_context_property("storage_target")
+    in_backup = _default_context_property("in_backup")
+    in_prune = _default_context_property("in_prune")
+    uploaded_count = _default_context_property("uploaded")
+    skipped_count = _default_context_property("skipped")
+
     def __init__(self):
-        self.lock = threading.Lock()
-        self.machine = MACHINE_NAME
-        self.current_snapshot = SNAPSHOT_ID
-        self.current_storage_target = ""
-        self.in_backup = False
-        self.in_prune = False
-        self.uploaded_count = 0
-        self.skipped_count = 0
+        self.lock = threading.RLock()
+        self.contexts = {"": RunContext("", MACHINE_NAME, SNAPSHOT_ID)}
+        self._use_seq = 0
         self._log_time = 0.0
 
-    def _backup_labels(self) -> tuple | None:
-        sid = self.current_snapshot
-        tgt = self.current_storage_target
-        mach = self.machine
-        if not sid or not tgt or not mach:
-            return None
-        return (sid, tgt, mach)
+    # -- context bookkeeping -------------------------------------------------
 
-    def _prune_labels(self) -> tuple | None:
-        tgt = self.current_storage_target
-        mach = self.machine
-        if not tgt or not mach:
-            return None
-        return (tgt, mach)
+    def _context(self, run_id: str) -> RunContext:
+        self._use_seq += 1
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            ctx = RunContext(run_id, MACHINE_NAME, SNAPSHOT_ID)
+            self.contexts[run_id] = ctx
+            self._evict_contexts()
+        ctx.last_used = self._use_seq
+        return ctx
 
-    def _end_active_backup(self):
+    def _evict_contexts(self):
+        while len(self.contexts) > MAX_RUN_CONTEXTS:
+            candidates = [c for c in self.contexts.values() if c.run_id]
+            idle = [c for c in candidates if not c.in_backup and not c.in_prune]
+            victim = min(idle or candidates, key=lambda c: c.last_used)
+            logger.debug("Dropping run context %s (limit %d)",
+                         victim.run_id, MAX_RUN_CONTEXTS)
+            del self.contexts[victim.run_id]
+
+    # -- legacy helpers (default context unless one is given) ----------------
+
+    def _backup_labels(self, ctx: RunContext | None = None) -> tuple | None:
+        return (ctx or self.contexts[""]).backup_labels()
+
+    def _prune_labels(self, ctx: RunContext | None = None) -> tuple | None:
+        return (ctx or self.contexts[""]).prune_labels()
+
+    def _end_active_backup(self, ctx: RunContext | None = None):
         """End backup on section transition (interleaved logs from concurrent runs)."""
-        if self.in_backup:
-            bl = self._backup_labels()
+        ctx = ctx or self.contexts[""]
+        if ctx.in_backup:
+            bl = ctx.backup_labels()
             if bl:
                 logger.warning("Closing active backup %s -> %s (new section arrived before completion)",
                                bl[0], bl[1])
                 backup_running.labels(*bl).set(0)
                 backup_speed_bps.labels(*bl).set(0)
                 backup_progress.labels(*bl).set(0)
-        self.in_backup = False
+        ctx.in_backup = False
 
-    def _end_active_prune(self):
+    def _end_active_prune(self, ctx: RunContext | None = None):
         """End prune section on transition (sets running=0 but not success ts)."""
-        if self.in_prune:
-            pl = self._prune_labels()
+        ctx = ctx or self.contexts[""]
+        if ctx.in_prune:
+            pl = ctx.prune_labels()
             if pl:
                 prune_running.labels(*pl).set(0)
-        self.in_prune = False
+        ctx.in_prune = False
+
+    # -- line processing -----------------------------------------------------
 
     def process_line(self, line: str, log_time: float = 0.0):
         line = line.strip()
@@ -731,25 +853,40 @@ class BackupState:
         with self.lock:
             self._log_time = log_time or time.time()
             exporter_last_activity_ts.set(self._log_time)
-            self._process_line_inner(line)
+            run_id = ""
+            tag = RE_RUN_TAG.match(line)
+            if tag:
+                run_id = tag.group("run")
+                line = line[tag.end():]
+                if not line:
+                    return
+            self._process_line_inner(line, run_id)
 
-    def _process_line_inner(self, line: str):
-
-        # --- Structured metadata marker ---
+    def _process_line_inner(self, line: str, run_id: str = ""):
+        # --- Structured metadata marker (may name its own run context) ---
         m = RE_META_LINE.match(line)
         if m:
+            pairs = {}
             for kv in m.group("kvpairs").split():
                 if "=" in kv:
                     k, v = kv.split("=", 1)
-                    if k == "snapshot_id":
-                        self.current_snapshot = v
-                    elif k == "storage_target":
-                        self.current_storage_target = v
-                    elif k == "machine":
-                        self.machine = v
-            logger.debug("META: snapshot=%s target=%s",
-                         self.current_snapshot, self.current_storage_target)
+                    pairs[k] = v
+            for key in _META_RUN_KEYS:
+                if pairs.get(key):
+                    run_id = pairs[key]
+                    break
+            ctx = self._context(run_id)
+            if "snapshot_id" in pairs:
+                ctx.snapshot = pairs["snapshot_id"]
+            if "storage_target" in pairs:
+                ctx.storage_target = pairs["storage_target"]
+            if "machine" in pairs:
+                ctx.machine = pairs["machine"]
+            logger.debug("META[%s]: snapshot=%s target=%s",
+                         run_id, ctx.snapshot, ctx.storage_target)
             return
+
+        ctx = self._context(run_id)
 
         # --- Section headers ---
         header = RE_SECTION_HEADER.match(line)
@@ -759,30 +896,30 @@ class BackupState:
             storage_name = header.group("storage") or ""
 
             if sec_type == "backup":
-                self._end_active_backup()
-                self._end_active_prune()
+                self._end_active_backup(ctx)
+                self._end_active_prune(ctx)
 
-                self.in_backup = True
-                self.in_prune = False
-                self.uploaded_count = 0
-                self.skipped_count = 0
-                self.current_storage_target = ""
+                ctx.in_backup = True
+                ctx.in_prune = False
+                ctx.uploaded = 0
+                ctx.skipped = 0
+                ctx.storage_target = ""
 
                 if storage_name:
                     if direction == "secondary" and storage_name.endswith("C"):
-                        self.current_snapshot = storage_name[:-1]
+                        ctx.snapshot = storage_name[:-1]
                     else:
-                        self.current_snapshot = storage_name
+                        ctx.snapshot = storage_name
 
                 logger.info("Backup section: %s (%s) snapshot=%s",
-                            direction, storage_name, self.current_snapshot)
+                            direction, storage_name, ctx.snapshot)
 
             elif sec_type == "prune":
-                self._end_active_backup()
-                self._end_active_prune()
+                self._end_active_backup(ctx)
+                self._end_active_prune(ctx)
 
-                self.in_prune = True
-                self.current_storage_target = ""
+                ctx.in_prune = True
+                ctx.storage_target = ""
 
                 logger.info("Prune section: %s", direction)
             return
@@ -791,38 +928,38 @@ class BackupState:
         m = RE_STORAGE_SET.search(line)
         if m:
             raw_url = m.group("storage_url")
-            self.current_storage_target = _extract_storage_target(raw_url)
+            ctx.storage_target = _extract_storage_target(raw_url)
 
-            if self.in_backup:
-                bl = self._backup_labels()
+            if ctx.in_backup:
+                bl = ctx.backup_labels()
                 if bl:
                     backup_running.labels(*bl).set(1)
                     backup_progress.labels(*bl).set(0)
                     backup_speed_bps.labels(*bl).set(0)
                     backup_chunks_uploaded.labels(*bl).set(0)
                     backup_chunks_skipped.labels(*bl).set(0)
-            elif self.in_prune:
-                pl = self._prune_labels()
+            elif ctx.in_prune:
+                pl = ctx.prune_labels()
                 if pl:
                     prune_running.labels(*pl).set(1)
 
             logger.debug("Storage target: %s (from %s)",
-                         self.current_storage_target, raw_url)
+                         ctx.storage_target, raw_url)
             return
 
         # --- Chunk upload/skip (real-time progress) ---
         m = RE_CHUNK_LINE.search(line)
-        if m and self.in_backup:
-            bl = self._backup_labels()
+        if m and ctx.in_backup:
+            bl = ctx.backup_labels()
             if not bl:
                 return
 
             if m.group("action") == "Uploaded":
-                self.uploaded_count += 1
-                backup_chunks_uploaded.labels(*bl).set(self.uploaded_count)
+                ctx.uploaded += 1
+                backup_chunks_uploaded.labels(*bl).set(ctx.uploaded)
             else:
-                self.skipped_count += 1
-                backup_chunks_skipped.labels(*bl).set(self.skipped_count)
+                ctx.skipped += 1
+                backup_chunks_skipped.labels(*bl).set(ctx.skipped)
 
             backup_speed_bps.labels(*bl).set(
                 _parse_speed(m.group("speed"), m.group("speed_unit"))
@@ -836,14 +973,14 @@ class BackupState:
         m = RE_BACKUP_END.search(line)
         if m:
             backups_seen.inc()
-            bl = self._backup_labels()
+            bl = ctx.backup_labels()
             if not bl:
                 logger.warning(
                     "Backup completed but could not be labelled "
                     "(snapshot_id=%r storage_target=%r machine=%r) - metrics dropped. "
                     "Set SNAPSHOT_ID and MACHINE_NAME, or emit DUPLICACY_META / "
                     "section headers.",
-                    self.current_snapshot, self.current_storage_target, self.machine,
+                    ctx.snapshot, ctx.storage_target, ctx.machine,
                 )
                 return
             revision = int(m.group("revision"))
@@ -857,14 +994,15 @@ class BackupState:
             # without it skipped nothing.
             last_files_skipped.labels(*bl).set(0)
             last_directories_skipped.labels(*bl).set(0)
-            self.in_backup = False
+            ctx.in_backup = False
+            ctx.completed_labels = bl
             logger.info("Backup completed: %s -> %s rev %d", bl[0], bl[1], revision)
             return
 
         # --- Entries left out (follows the completion line and the stats) ---
         m = RE_BACKUP_SKIPPED.search(line)
         if m and (m.group("files") or m.group("dirs")):
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             files = int(m.group("files") or 0)
@@ -878,7 +1016,7 @@ class BackupState:
         # --- BACKUP_STATS Files ---
         m = RE_STATS_FILES.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             last_files_total.labels(*bl).set(int(m.group("total").replace(",", "")))
@@ -891,7 +1029,7 @@ class BackupState:
         # --- BACKUP_STATS All chunks ---
         m = RE_STATS_CHUNKS.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             uploaded = _parse_size(m.group("uploaded_bytes"), m.group("uploaded_unit"))
@@ -903,7 +1041,7 @@ class BackupState:
         # --- BACKUP_STATS Total running time ---
         m = RE_STATS_TIME.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             last_duration.labels(*bl).set(
@@ -913,40 +1051,40 @@ class BackupState:
             return
 
         # --- Backup failure ---
-        if self.in_backup and ("Backup failed" in line or "backup failed" in line):
-            bl = self._backup_labels()
+        if ctx.in_backup and ("Backup failed" in line or "backup failed" in line):
+            bl = ctx.backup_labels()
             if bl:
                 backup_running.labels(*bl).set(0)
                 backup_speed_bps.labels(*bl).set(0)
                 last_exit_code.labels(*bl).set(1)
-            self.in_backup = False
+            ctx.in_backup = False
             logger.warning("Backup failure detected")
             return
 
         # --- Prune completion ---
-        if self.in_prune:
+        if ctx.in_prune:
             lower = line.lower()
             if any(p in lower for p in _PRUNE_COMPLETION_PATTERNS):
-                pl = self._prune_labels()
+                pl = ctx.prune_labels()
                 if pl:
                     prune_running.labels(*pl).set(0)
                     last_prune_success_ts.labels(*pl).set(self._log_time)
-                self.in_prune = False
+                ctx.in_prune = False
                 logger.info("Prune completed: %s", pl)
                 return
 
         # --- Notification line (machine/snapshot, informational fallback) ---
         if "\u2014" in line and "*" in line:
-            self._end_active_prune()
+            self._end_active_prune(ctx)
 
             machine_match = re.search(r"\*(.+?)\*", line)
             snapshot_match = re.search(r"_(.+?)_", line.split("\u2014", 1)[-1])
             if machine_match and not MACHINE_NAME:
-                self.machine = machine_match.group(1)
-            if snapshot_match and not self.in_backup:
-                self.current_snapshot = snapshot_match.group(1)
+                ctx.machine = machine_match.group(1)
+            if snapshot_match and not ctx.in_backup:
+                ctx.snapshot = snapshot_match.group(1)
             logger.debug("Notification: machine=%s snapshot=%s in_backup=%s",
-                         self.machine, self.current_snapshot, self.in_backup)
+                         ctx.machine, ctx.snapshot, ctx.in_backup)
 
 
 # ---------------------------------------------------------------------------

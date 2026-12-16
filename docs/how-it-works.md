@@ -30,6 +30,15 @@ flowchart LR
 5. In a prune section, `All fossil collections have been removed` (or `no snapshot to delete`, `nothing to
    prune`) sets the prune success timestamp.
 
+### Two backups writing to one log
+
+The parser keeps a separate state per run. Lines that start with a run tag, `[run:<id>] `, are parsed in that
+run's own state, so two backups that write to one log at the same time never mix their revision, statistics or
+skipped-file counts. A wrapper can add the tag with `duplicacy backup ... | sed "s/^/[run:$RUN_ID] /"`. A
+`DUPLICACY_META run_id=<id> ...` line sets the labels of that run. Untagged lines share one default state,
+which works as before. In that state, the statistics and the "not included" line that follow a completion
+line still go to the backup that completed, even when the next section has already started.
+
 A plain `duplicacy backup` log has no section header, so nothing opens a run: the summary lines still
 resolve when `SNAPSHOT_ID` and `MACHINE_NAME` are set, but the live series stay at zero.
 
