@@ -1111,6 +1111,33 @@ class TestMetricsHTTPHandler:
         MetricsHTTPHandler.webhook_handler = None
         assert self._status(response) == 400
 
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_post_webhook_duplicate_and_invalid(self):
+        MetricsHTTPHandler.webhook_handler = WebhookHandler(BackupState())
+        body = json.dumps({"directory": "/x/httpdup", "computer": "wt", "storage": "",
+                           "result": "Success", "start_time": 10, "end_time": 20})
+        try:
+            first = self._make_handler("POST", "/webhook", body=body)
+            again = self._make_handler("POST", "/webhook", body=body)
+            bad = self._make_handler("POST", "/webhook",
+                                     body=json.dumps({"upload_chunk_size": "many"}))
+        finally:
+            MetricsHTTPHandler.webhook_handler = None
+        assert self._status(first) == 200 and first.endswith(b"OK\n")
+        assert self._status(again) == 200 and b"IGNORED duplicate" in again
+        assert self._status(bad) == 400
+
+    def test_post_webhook_body_too_large(self):
+        MetricsHTTPHandler.webhook_handler = WebhookHandler(BackupState())
+        req = _FakeRequest()
+        req.data = (b"POST /webhook HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 99999999\r\n\r\n")
+        try:
+            MetricsHTTPHandler(req, ("127.0.0.1", 1), MagicMock())
+        finally:
+            MetricsHTTPHandler.webhook_handler = None
+        assert self._status(req.sent) == 413
+
     def test_post_404(self):
         """POST to unknown path returns 404."""
         assert self._status(self._make_handler("POST", "/unknown")) == 404

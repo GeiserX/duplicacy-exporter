@@ -935,6 +935,36 @@ class BackupState:
         # the hashes of the lines parsed at exactly that timestamp.
         self.cursor_ns = 0
         self.cursor_seen = set()
+        # Webhook delivery history per backup series:
+        # "\x1f"-joined labels -> {"end": newest applied end_time, "keys": [...]}
+        self.webhook_history = {}
+
+    # -- webhook idempotency -------------------------------------------------
+
+    @staticmethod
+    def _series_key(labels: tuple) -> str:
+        return "\x1f".join(labels)
+
+    def webhook_verdict(self, labels: tuple, event_key: str, end_time: float) -> str:
+        """``ok``, ``duplicate`` or ``stale`` for a report. Hold ``self.lock``."""
+        entry = self.webhook_history.get(self._series_key(labels))
+        if entry is None:
+            return "ok"
+        if event_key in entry["keys"]:
+            return "duplicate"
+        if end_time and end_time < entry["end"]:
+            return "stale"
+        return "ok"
+
+    def webhook_record(self, labels: tuple, event_key: str, end_time: float):
+        """Remember an applied report. Hold ``self.lock``."""
+        key = self._series_key(labels)
+        entry = self.webhook_history.pop(key, None) or {"end": 0, "keys": []}
+        entry["end"] = max(entry["end"], end_time or 0)
+        entry["keys"] = (entry["keys"] + [event_key])[-WEBHOOK_DEDUP_KEYS:]
+        self.webhook_history[key] = entry  # re-insert: most recent last
+        while len(self.webhook_history) > MAX_WEBHOOK_SERIES:
+            self.webhook_history.pop(next(iter(self.webhook_history)))
 
     # -- Docker cursor -------------------------------------------------------
 
@@ -971,6 +1001,11 @@ class BackupState:
             "cursor": {"docker_ns": self.cursor_ns,
                        "seen": sorted(self.cursor_seen)},
             "contexts": [ctx.to_dict() for ctx in self.contexts.values()],
+            "webhook": [
+                {"series": key.split("\x1f"), "end": entry["end"],
+                 "keys": list(entry["keys"])}
+                for key, entry in self.webhook_history.items()
+            ],
         }
 
     def prepare_checkpoint_state(self, doc: dict):
@@ -1013,8 +1048,31 @@ class BackupState:
                     ctx.snapshot = SNAPSHOT_ID
             contexts.setdefault("", RunContext("", MACHINE_NAME, SNAPSHOT_ID))
 
+        history = None
+        raw_history = doc.get("webhook")
+        if raw_history is not None:
+            if not isinstance(raw_history, list) or len(raw_history) > MAX_WEBHOOK_SERIES:
+                raise CheckpointError("'webhook' is malformed")
+            history = {}
+            for item in raw_history:
+                if not isinstance(item, dict):
+                    raise CheckpointError("'webhook' entry is not an object")
+                series, end, keys = item.get("series"), item.get("end"), item.get("keys")
+                if (not isinstance(series, list) or len(series) != len(BACKUP_LABELS)
+                        or not all(isinstance(v, str) for v in series)):
+                    raise CheckpointError("'webhook' series is malformed")
+                if (isinstance(end, bool) or not isinstance(end, (int, float))
+                        or not math.isfinite(end) or end < 0):
+                    raise CheckpointError("'webhook' end is not a finite time")
+                if (not isinstance(keys, list) or len(keys) > WEBHOOK_DEDUP_KEYS
+                        or not all(isinstance(k, str) for k in keys)):
+                    raise CheckpointError("'webhook' keys are malformed")
+                history[self._series_key(tuple(series))] = {"end": end, "keys": list(keys)}
+
         def apply():
             with self.lock:
+                if history is not None:
+                    self.webhook_history = history
                 self.cursor_ns = cursor_ns
                 self.cursor_seen = seen
                 if contexts is not None:
@@ -1322,15 +1380,90 @@ class BackupState:
 # Webhook handler (for Duplicacy Web UI report_url)
 # ---------------------------------------------------------------------------
 
+# Largest webhook body accepted; a Web UI report is under 2 KB.
+WEBHOOK_MAX_BODY = 1024 * 1024
+# Delivery keys remembered per backup series, and series remembered in total.
+WEBHOOK_DEDUP_KEYS = 32
+MAX_WEBHOOK_SERIES = 1024
+# An end_time further ahead of this clock than this is not trusted.
+WEBHOOK_MAX_CLOCK_SKEW = 86400
+
+_WEBHOOK_NUMBER_FIELDS = (
+    "start_time", "end_time",
+    "total_files", "new_files", "total_file_size", "new_file_size",
+    "total_chunks", "new_chunks", "total_chunk_size", "new_chunk_size",
+    "total_file_chunks", "new_file_chunks",
+    "total_file_chunk_size", "new_file_chunk_size",
+    "total_metadata_chunks", "new_metadata_chunks",
+    "total_metadata_chunk_size", "new_metadata_chunk_size",
+    "upload_chunk_size", "uploaded_chunk_size",
+    "upload_file_chunk_size", "upload_metadata_chunk_size",
+)
+_WEBHOOK_STRING_FIELDS = (
+    "computer", "directory", "result", "storage", "storage_url",
+    "id", "snapshot_id", "name", "repository_id",
+)
+
+
+class WebhookRejected(ValueError):
+    """The webhook payload is invalid; nothing was changed."""
+
+
+def _validate_webhook_payload(payload) -> dict:
+    """Check every field the exporter reads before any metric changes.
+
+    Returns a copy with ``None`` values dropped. Raises :class:`WebhookRejected`
+    naming the first bad field.
+    """
+    if not isinstance(payload, dict):
+        raise WebhookRejected("payload is not a JSON object")
+    clean = {k: v for k, v in payload.items() if v is not None}
+    for key in _WEBHOOK_NUMBER_FIELDS:
+        if key not in clean:
+            continue
+        value = clean[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise WebhookRejected(f"'{key}' must be a finite non-negative number")
+    for key in _WEBHOOK_STRING_FIELDS:
+        if key in clean and not isinstance(clean[key], str):
+            raise WebhookRejected(f"'{key}' must be a string")
+    start, end = clean.get("start_time", 0), clean.get("end_time", 0)
+    if start and end and end < start:
+        raise WebhookRejected("'end_time' is before 'start_time'")
+    return clean
+
+
 class WebhookHandler:
+    """Applies Duplicacy Web UI reports.
+
+    Reports are idempotent and ordered per backup series: a retried delivery of
+    the same run is dropped (so ``duplicacy_backup_bytes_uploaded_total`` is
+    never counted twice), and a report whose ``end_time`` is older than the
+    newest one already applied is dropped as stale. The delivery history is
+    kept in the :class:`BackupState`, so it is saved in the checkpoint.
+    """
+
     def __init__(self, state: BackupState):
         self.state = state
 
-    def handle(self, payload: dict):
+    @staticmethod
+    def _event_key(payload: dict, start: float, end: float) -> str:
+        if end:
+            return f"t:{start!r}:{end!r}"
+        canonical = json.dumps(payload, sort_keys=True, default=str)
+        return "h:" + hashlib.blake2b(canonical.encode(), digest_size=12).hexdigest()
+
+    def handle(self, payload) -> str:
+        """Apply one report. Returns ``ok``, ``duplicate`` or ``stale``.
+
+        Raises :class:`WebhookRejected` (and changes nothing) when invalid.
+        """
+        payload = _validate_webhook_payload(payload)
         logger.debug("Webhook raw payload: %s", json.dumps(payload, sort_keys=True))
 
-        machine = payload.get("computer", MACHINE_NAME or "unknown")
-        storage = payload.get("storage", payload.get("storage_url", ""))
+        machine = payload.get("computer") or MACHINE_NAME or "unknown"
+        storage = payload.get("storage") or payload.get("storage_url") or ""
         storage_target = _extract_storage_target(storage) if storage else "unknown"
 
         # Duplicacy Web UI's report payload has no "id" field, so the previous
@@ -1356,40 +1489,56 @@ class WebhookHandler:
                 "cannot be told apart; got keys=%s", sorted(payload))
 
         result = payload.get("result", "")
-        exit_code = 0 if result.lower() == "success" else 1
-        last_exit_code.labels(*labels).set(exit_code)
-
-        if exit_code == 0:
-            last_success_ts.labels(*labels).set(time.time())
+        success = result.lower() == "success"
 
         start_time = payload.get("start_time", 0)
         end_time = payload.get("end_time", 0)
-        if start_time and end_time:
-            last_duration.labels(*labels).set(end_time - start_time)
-
-        last_files_total.labels(*labels).set(payload.get("total_files", 0))
-        last_files_new.labels(*labels).set(payload.get("new_files", 0))
-        last_chunks_new.labels(*labels).set(payload.get("new_chunks", 0))
+        now = time.time()
+        # A report time we can order by: present, and not absurdly ahead of us.
+        trusted_end = end_time if 0 < end_time <= now + WEBHOOK_MAX_CLOCK_SKEW else 0
+        duration = end_time - start_time if (start_time and end_time) else 0
 
         # The Web UI report field is `upload_chunk_size` (no "d"); accept the
         # historical `uploaded_chunk_size` spelling too for forward/backward safety.
         uploaded = _get_first(payload, "upload_chunk_size", "uploaded_chunk_size")
-        last_bytes_uploaded.labels(*labels).set(uploaded)
-        last_bytes_new.labels(*labels).set(payload.get("new_file_size", 0))
-        last_files_size.labels(*labels).set(_get_first(payload, "total_file_size"))
-        last_chunks_size.labels(*labels).set(_get_first(payload, "total_chunk_size"))
-        if uploaded > 0:
-            total_bytes_uploaded.labels(*labels).inc(uploaded)
+        event_key = self._event_key(payload, start_time, trusted_end)
 
-        duration = end_time - start_time if (start_time and end_time) else 0
-        if duration > 0 and uploaded > 0:
-            backup_speed_bps.labels(*labels).set(uploaded / duration)
+        with self.state.lock:
+            verdict = self.state.webhook_verdict(labels, event_key, trusted_end)
+            if verdict != "ok":
+                logger.info("Webhook %s for %s (end_time=%s): ignored",
+                            verdict, snapshot_id, end_time)
+                return verdict
 
-        backup_running.labels(*labels).set(0)
-        backup_progress.labels(*labels).set(1.0)
+            last_exit_code.labels(*labels).set(0 if success else 1)
+            if success:
+                last_success_ts.labels(*labels).set(trusted_end or now)
+            if start_time and end_time:
+                last_duration.labels(*labels).set(duration)
+
+            last_files_total.labels(*labels).set(payload.get("total_files", 0))
+            last_files_new.labels(*labels).set(payload.get("new_files", 0))
+            last_chunks_new.labels(*labels).set(payload.get("new_chunks", 0))
+            last_bytes_uploaded.labels(*labels).set(uploaded)
+            last_bytes_new.labels(*labels).set(payload.get("new_file_size", 0))
+            last_files_size.labels(*labels).set(_get_first(payload, "total_file_size"))
+            last_chunks_size.labels(*labels).set(_get_first(payload, "total_chunk_size"))
+            if uploaded > 0:
+                total_bytes_uploaded.labels(*labels).inc(uploaded)
+
+            # Average speed of the finished run; 0 when nothing was uploaded,
+            # when the duration is unknown, or when the run failed.
+            speed = uploaded / duration if (success and duration > 0) else 0
+            backup_speed_bps.labels(*labels).set(speed)
+            backup_running.labels(*labels).set(0)
+            # A failed run did not reach 100%.
+            backup_progress.labels(*labels).set(1.0 if success else 0.0)
+
+            self.state.webhook_record(labels, event_key, trusted_end)
 
         logger.info("Webhook: %s result=%s uploaded=%d duration=%ds",
                      snapshot_id, result, uploaded, duration)
+        return "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1606,25 +1755,41 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def _reply(self, status: int, body: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        if self.path == WEBHOOK_PATH and self.webhook_handler:
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length)
-            try:
-                payload = json.loads(body)
-                self.webhook_handler.handle(payload)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                self.wfile.write(b"OK\n")
-            except (json.JSONDecodeError, Exception) as exc:
-                logger.error("Webhook error: %s", exc)
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(str(exc).encode())
-        else:
+        if self.path != WEBHOOK_PATH or not self.webhook_handler:
             self.send_response(404)
             self.end_headers()
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._reply(400, b"invalid Content-Length\n")
+            return
+        if content_length < 0 or content_length > WEBHOOK_MAX_BODY:
+            self._reply(413 if content_length > 0 else 400, b"bad request size\n")
+            return
+        body = self.rfile.read(content_length)
+        try:
+            payload = json.loads(body)
+            verdict = self.webhook_handler.handle(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError, WebhookRejected) as exc:
+            logger.error("Webhook rejected: %s", exc)
+            self._reply(400, f"{exc}\n".encode())
+            return
+        except Exception as exc:  # noqa: BLE001 - never crash the server
+            logger.exception("Webhook error: %s", exc)
+            self._reply(500, b"internal error\n")
+            return
+        # A duplicate or stale report is answered 200 too: a retry would only
+        # repeat it.
+        self._reply(200, b"OK\n" if verdict == "ok" else f"IGNORED {verdict}\n".encode())
 
     def log_message(self, format, *args):
         pass
