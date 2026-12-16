@@ -543,8 +543,10 @@ RE_CHUNK_LINE = re.compile(
 
 RE_STORAGE_SET = re.compile(r"Storage set to (?P<storage_url>\S+)")
 
+# The path may contain spaces ("/mnt/My Photos"), so match lazily up to the
+# fixed " at revision N completed" tail.
 RE_BACKUP_END = re.compile(
-    r"Backup for (?P<path>\S+) at revision (?P<revision>\d+) completed"
+    r"Backup for (?P<path>.+?) at revision (?P<revision>\d+) completed"
 )
 
 RE_STATS_FILES = re.compile(
@@ -569,8 +571,11 @@ RE_BACKUP_SKIPPED = re.compile(
     r"(?:(?P<files>\d+) files?)? (?:was|were) not included due to access errors"
 )
 
+# Duplicacy's PrettyTime prints "HH:MM:SS", "1 day HH:MM:SS" or
+# "N days HH:MM:SS"; the older "D:HH:MM:SS" form is still accepted.
 RE_STATS_TIME = re.compile(
-    r"Total running time:\s*(?:(?P<days>\d+):)?(?P<hours>\d{2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})"
+    r"Total running time:\s*(?:(?P<days>\d+)(?::|\s+days?\s+))?"
+    r"(?P<hours>\d{2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})"
 )
 
 # Section headers from dual-executor.sh:
@@ -582,7 +587,7 @@ RE_STATS_TIME = re.compile(
 RE_SECTION_HEADER = re.compile(
     r"^---\s*(?P<type>Backup|Prune)\s*"
     r"(?:->\s*)?(?P<direction>Primary|Secondary|Output)"
-    r"(?:\s*\((?P<storage>\w+)\))?\s*---$"
+    r"(?:\s*\((?P<storage>[\w-]+)\))?\s*---$"
 )
 
 # Structured metadata marker (from enhanced dual-executor.sh):
@@ -597,21 +602,50 @@ _PRUNE_COMPLETION_PATTERNS = [
 ]
 
 
+# Docker's RFC3339Nano prefix: up to 9 fractional digits (trailing zeros are
+# trimmed) and a ``Z`` or numeric offset. Python 3.10's ``fromisoformat`` accepts
+# neither nanoseconds nor ``Z``, so the prefix is parsed by hand.
+RE_DOCKER_TS = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})T(?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d{1,9}))?(?P<tz>Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_docker_timestamp_ns(line: str) -> tuple[int, str]:
+    """Like :func:`_parse_docker_timestamp`, but returns integer nanoseconds.
+
+    Integer nanoseconds keep Docker's full precision, so two lines logged in the
+    same microsecond still sort and compare exactly (a float cannot).
+    Returns (0, original_line) when the line has no timestamp prefix.
+    """
+    if len(line) < 20 or line[4] != '-':
+        return 0, line
+    space = line.find(' ')
+    if space < 0:
+        return 0, line
+    m = RE_DOCKER_TS.match(line[:space])
+    if not m:
+        return 0, line
+    tz = m.group("tz")
+    try:
+        dt = datetime.fromisoformat(
+            f"{m.group('date')}T{m.group('time')}{'+00:00' if tz == 'Z' else tz}")
+    except ValueError:
+        return 0, line
+    frac = (m.group("frac") or "").ljust(9, "0")
+    return int(dt.timestamp()) * 1_000_000_000 + int(frac), line[space + 1:]
+
+
 def _parse_docker_timestamp(line: str) -> tuple[float, str]:
     """Parse RFC3339Nano timestamp prefix from Docker log lines (timestamps=true).
 
     Returns (unix_ts, stripped_line). If no timestamp found, returns (0, original_line).
     Docker format: ``2006-01-02T15:04:05.999999999Z <log content>``
     """
-    if len(line) < 20 or line[4] != '-':
+    ts_ns, rest = _parse_docker_timestamp_ns(line)
+    if not ts_ns:
         return 0.0, line
-    try:
-        space = line.index(' ')
-        ts_str = line[:space]
-        dt = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
-        return dt.timestamp(), line[space + 1:]
-    except (ValueError, IndexError):
-        return 0.0, line
+    return ts_ns / 1_000_000_000, rest
 
 
 def _parse_size(value_str: str, unit: str) -> float:
