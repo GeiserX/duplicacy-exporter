@@ -1733,6 +1733,56 @@ class StoragePoller:
 
 
 # ---------------------------------------------------------------------------
+# Readiness (/ready)
+# ---------------------------------------------------------------------------
+
+class Readiness:
+    """What ``/ready`` reports: startup finished and each collector connected.
+
+    ``/health`` stays a pure liveness check. ``/ready`` is 200 once ``main()``
+    has finished starting and every registered collector is connected: the
+    Docker log stream is open, or the log file is open. A connected collector
+    that sees no lines (the nightly backup has not started) is ready; being
+    idle is normal. Webhook mode has no collector to wait for.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self.initialized = False
+            self.components = {}
+
+    def set(self, name: str, ok: bool, detail: str):
+        with self._lock:
+            previous = self.components.get(name)
+            self.components[name] = (ok, detail)
+        if previous is None or previous[0] != ok:
+            logger.log(logging.INFO if ok else logging.WARNING,
+                       "Readiness %s: %s (%s)", name, "ready" if ok else "not ready", detail)
+
+    def mark_initialized(self):
+        with self._lock:
+            self.initialized = True
+
+    def status(self) -> tuple:
+        """(ready, detail lines)."""
+        with self._lock:
+            lines = [] if self.initialized else ["startup: initializing"]
+            ready = self.initialized
+            for name in sorted(self.components):
+                ok, detail = self.components[name]
+                lines.append(f"{name}: {'ok' if ok else 'not ready'} ({detail})")
+                ready = ready and ok
+        return ready, lines
+
+
+READINESS = Readiness()
+
+
+# ---------------------------------------------------------------------------
 # HTTP server (serves /metrics and optionally /webhook)
 # ---------------------------------------------------------------------------
 
@@ -1751,6 +1801,11 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"OK\n")
+        elif self.path in ("/ready", "/readyz"):
+            ready, lines = READINESS.status()
+            body = ("READY\n" if ready else "NOT READY\n") + "".join(
+                f"{line}\n" for line in lines)
+            self._reply(200 if ready else 503, body.encode())
         else:
             self.send_response(404)
             self.end_headers()
@@ -1886,6 +1941,7 @@ def tail_docker_logs(state: BackupState, container_name: str, stop_event=None):
             if resp.status != 200:
                 body = resp.read().decode(errors="replace")
                 raise RuntimeError(f"Docker API {resp.status}: {body}")
+            READINESS.set("log_tail", True, f"streaming container {container_name}")
 
             buf = b""
             while not stop.is_set():
@@ -1915,10 +1971,13 @@ def tail_docker_logs(state: BackupState, container_name: str, stop_event=None):
                 break
             # The stream ended (container stopped or restarted). Reconnect from
             # the cursor after a short pause instead of spinning.
+            READINESS.set("log_tail", False,
+                          f"log stream of {container_name} ended, reconnecting")
             _pause(stop, 1)
         except Exception as exc:
             if stop.is_set():
                 break
+            READINESS.set("log_tail", False, f"Docker log stream error: {exc}")
             logger.warning("Docker log tail error (will retry in 10s): %s", exc)
             _pause(stop, 10)
         finally:
@@ -1961,6 +2020,7 @@ def tail_log_file(state: BackupState, file_path: str, stop_event=None):
     while not stop.is_set():
         try:
             with open(file_path, "r") as f:
+                READINESS.set("log_tail", True, f"tailing {file_path}")
                 if resume_at is None:
                     f.seek(0, 2)
                 else:
@@ -2023,10 +2083,12 @@ def tail_log_file(state: BackupState, file_path: str, stop_event=None):
         except FileNotFoundError:
             # Whatever appears at the path later is unread content.
             resume_at = 0
+            READINESS.set("log_tail", False, f"{file_path} not found")
             logger.warning("Log file %s not found, retrying in 10s...", file_path)
             _pause(stop, 10)
         except Exception as exc:
             flush()
+            READINESS.set("log_tail", False, f"cannot read {file_path}: {exc}")
             logger.warning("Log file tail error (retrying in 10s): %s", exc)
             _pause(stop, 10)
     flush()
@@ -2067,6 +2129,7 @@ def main():
         persist_thread.start()
 
     if MODE == "log_tail":
+        READINESS.set("log_tail", False, "starting")
         if LOG_FILE:
             tailer = threading.Thread(
                 target=tail_log_file, args=(state, LOG_FILE, stop), daemon=True
@@ -2110,6 +2173,7 @@ def main():
 
     signal.signal(signal.SIGTERM, _graceful_shutdown)
 
+    READINESS.mark_initialized()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
