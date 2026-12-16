@@ -1296,16 +1296,64 @@ def tail_docker_logs(state: BackupState, container_name: str):
 
 def tail_log_file(state: BackupState, file_path: str):
     logger.info("Tailing log file: %s", file_path)
+    resume_at = None  # set only by truncate/rotate detection; every other open seeks to EOF
+    last_stat_warning = 0.0
     while True:
         try:
             with open(file_path, "r") as f:
-                f.seek(0, 2)
+                if resume_at is None:
+                    f.seek(0, 2)
+                else:
+                    f.seek(resume_at)
+                    resume_at = None
                 while True:
                     line = f.readline()
                     if line:
                         state.process_line(line)
-                    else:
-                        time.sleep(0.5)
+                        continue
+                    time.sleep(0.5)
+                    try:
+                        st = os.stat(file_path)
+                    except FileNotFoundError:
+                        # Whatever reappears at the path is unread content.
+                        resume_at = 0
+                        logger.info("Log file %s disappeared, reopening from the start", file_path)
+                        break
+                    except OSError as exc:
+                        # The open fd is still good: keep tailing; detection
+                        # resumes when stat does.
+                        now = time.monotonic()
+                        if now - last_stat_warning >= 60:
+                            last_stat_warning = now
+                            logger.warning(
+                                "Cannot stat %s (%s); truncation detection paused",
+                                file_path, exc,
+                            )
+                        continue
+                    # Detection is best-effort: without a position or inode,
+                    # keep tailing without it.
+                    try:
+                        truncated = st.st_size < f.tell()
+                    except (AttributeError, OSError):
+                        truncated = False
+                    if not truncated:
+                        try:
+                            truncated = st.st_ino != os.fstat(f.fileno()).st_ino
+                        except (AttributeError, OSError):
+                            pass
+                    if truncated:
+                        # Same inode: stat cannot tell a kept already-read
+                        # prefix from fresh writes racing the truncation, so
+                        # resume at the new EOF and never replay consumed
+                        # bytes (the persisted counters stay honest).
+                        # Replaced inode: everything is new.
+                        try:
+                            same_inode = st.st_ino == os.fstat(f.fileno()).st_ino
+                        except (AttributeError, OSError):
+                            same_inode = False
+                        resume_at = st.st_size if same_inode else 0
+                        logger.info("Log file truncated or rotated, reopening %s", file_path)
+                        break
         except FileNotFoundError:
             logger.warning("Log file %s not found, retrying in 10s...", file_path)
             time.sleep(10)

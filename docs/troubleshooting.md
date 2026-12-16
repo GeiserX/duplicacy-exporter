@@ -8,6 +8,22 @@ Live progress needs a section header (`--- Backup -> Primary (<id>) ---`) to ope
 before `duplicacy backup` starts. The Web UI reports only when a backup ends, so `webhook` mode never has live
 values.
 
+## Stale metrics after logrotate truncates the log file
+
+In log file mode, logrotate can truncate the log in place (`copytruncate`) or replace it
+(create mode). The exporter detects both and reopens the file automatically, so a rotation no
+longer freezes `last_success` while backups keep running. If metrics still go stale, confirm the
+exporter watches the same path your writer appends to, and look for
+`Log file truncated or rotated, reopening` — or `Log file ... disappeared, reopening from the
+start` — in the exporter logs.
+
+A partial truncate is resumed at the new end of the file: an already-read prefix is not
+re-counted, and bytes written between the truncation and the next poll (about half a second)
+are skipped rather than replayed, so the persisted counters never double-count. Restarting the
+container also recovers a stuck tailer, but tailing resumes at the current end of the log:
+content written while the exporter was down is not re-read (persisted metric values survive the
+restart).
+
 ## Exporter starts but no metrics appear
 
 - **Log tail mode**: Verify the Docker socket is mounted (`/var/run/docker.sock:/var/run/docker.sock:ro`) and the `DOCKER_CONTAINER_NAME` matches your Duplicacy container exactly.
