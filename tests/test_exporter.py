@@ -2427,6 +2427,7 @@ class TestStoragePoller:
             seen_cmds.append(cmd)
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else CHECK_SAMPLE
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):
@@ -2462,6 +2463,7 @@ class TestStoragePoller:
         def fake_run(cmd, **kwargs):
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else "garbage\n"
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):
@@ -2485,6 +2487,7 @@ class TestStoragePoller:
         def fake_run(cmd, **kwargs):
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else CHECK_SAMPLE
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):

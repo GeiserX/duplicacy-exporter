@@ -125,6 +125,7 @@ def _load_poller_repositories() -> list:
 
     Each item is an object: {"path": str (required),
                              "storage": str (optional, default "default"),
+                             "storage_name": str (optional),
                              "snapshot_id": str (optional)}.
     Returns [] (with a warning) on invalid JSON or a non-list value.
     """
@@ -1490,13 +1491,52 @@ class StoragePoller:
         self.machine = MACHINE_NAME or socket.gethostname()
         self.stop_event = stop_event or threading.Event()
 
+    @staticmethod
+    def _storage_preference(repo: dict) -> tuple:
+        """(display label, duplicacy ``-storage`` name or None) for a repo.
+
+        ``storage`` is both the label and the storage name passed to
+        ``-storage``; ``default`` (or no ``storage``) passes no flag, which is
+        what duplicacy does anyway. ``storage_name``, when present, is the
+        storage name on its own and ``storage`` stays only the label; an empty
+        ``storage_name`` passes no flag (the old, label-only behaviour).
+        """
+        label = repo.get("storage") or "default"
+        if "storage_name" in repo:
+            preference = repo.get("storage_name") or None
+            if not repo.get("storage") and preference:
+                label = preference
+        else:
+            preference = label if label != "default" else None
+        return label, preference
+
+    @staticmethod
+    def _run(cmd: list, path: str) -> str:
+        """Run one duplicacy command; raise unless it exited 0."""
+        proc = subprocess.run(
+            cmd, timeout=POLLER_TIMEOUT, capture_output=True, text=True, cwd=path,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise RuntimeError(
+                f"{' '.join(cmd[1:3])} exited {proc.returncode}"
+                + (f": {detail[-1]}" if detail else ""))
+        return proc.stdout
+
     def _poll_repository(self, repo: dict):
-        """Run list + check for one repo and set its metrics. Raises on failure."""
+        """Run list + check for one repo and set its metrics. Raises on failure.
+
+        Nothing is published unless both commands exited 0 and parsed: a
+        failed ``check`` that still printed a size line must not look fresh.
+        """
         path = repo["path"]
-        storage_target = repo.get("storage", "default")
+        storage_target, preference = self._storage_preference(repo)
 
         list_cmd = [DUPLICACY_BIN, "-log", "list"]
         check_cmd = [DUPLICACY_BIN, "-log", "check", "-tabular", "-stats"]
+        if preference:
+            list_cmd += ["-storage", preference]
+            check_cmd += ["-storage", preference]
         snapshot_id = repo.get("snapshot_id")
         if snapshot_id:
             list_cmd += ["-id", snapshot_id]
@@ -1504,21 +1544,13 @@ class StoragePoller:
         else:
             list_cmd.append("-all")
 
-        list_proc = subprocess.run(
-            list_cmd, timeout=POLLER_TIMEOUT, capture_output=True,
-            text=True, cwd=path,
-        )
-        revisions = _parse_list_output(list_proc.stdout)
+        revisions = _parse_list_output(self._run(list_cmd, path))
+        total_chunks, total_bytes = _parse_check_stats(self._run(check_cmd, path))
+
         for sid, (count, last_rev) in revisions.items():
             sl = (sid, storage_target, self.machine)
             snapshot_revisions.labels(*sl).set(count)
             snapshot_last_revision.labels(*sl).set(last_rev)
-
-        check_proc = subprocess.run(
-            check_cmd, timeout=POLLER_TIMEOUT, capture_output=True,
-            text=True, cwd=path,
-        )
-        total_chunks, total_bytes = _parse_check_stats(check_proc.stdout)
         storage_total_chunks.labels(storage_target, self.machine).set(total_chunks)
         storage_total_size.labels(storage_target, self.machine).set(total_bytes)
 

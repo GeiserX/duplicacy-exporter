@@ -24,7 +24,7 @@ All configuration is done through environment variables:
 | `SHUTDOWN_TIMEOUT` | `5` | Seconds shutdown waits for each worker thread to stop before the final state write. |
 | `POLLER_ENABLED` | `false` | Enable the optional [storage poller](storage-poller.md). Truthy values: `1`, `true`, `yes`. Off by default. |
 | `POLLER_INTERVAL` | `86400` | Seconds between storage poller cycles (default 24h) |
-| `POLLER_REPOSITORIES` | _(empty)_ | JSON list of repositories to poll. Each item: `{"path": "...", "storage": "...", "snapshot_id": "..."}` (`path` required; `storage` defaults to `default`; `snapshot_id` optional) |
+| `POLLER_REPOSITORIES` | _(empty)_ | JSON list of repositories to poll. Each item: `{"path": "...", "storage": "...", "storage_name": "...", "snapshot_id": "..."}` (`path` required; `storage` defaults to `default`; the others optional). See [Which storage is polled](storage-poller.md#which-storage-is-polled). |
 | `DUPLICACY_BIN` | `duplicacy` | Path to the duplicacy CLI binary used by the poller |
 | `POLLER_TIMEOUT` | `1800` | Per-command timeout in seconds for `duplicacy list` / `check` |
 

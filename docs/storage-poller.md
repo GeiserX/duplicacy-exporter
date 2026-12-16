@@ -7,6 +7,11 @@ schedule:
 - `duplicacy -log list -all` → revision count and latest revision per snapshot id
 - `duplicacy -log check -tabular -stats` → total chunk count and total storage size
 
+Both commands get `-storage <name>` when the repository names a storage (see below), and `-id <snapshot_id>`
+instead of `-all` when it names a snapshot id. A command that exits non-zero counts as an error
+(`duplicacy_poller_errors_total`), publishes nothing and does not advance
+`duplicacy_poller_last_success_timestamp_seconds`, even when its output still has a size line.
+
 Enable it with `POLLER_ENABLED=true` and a `POLLER_REPOSITORIES` JSON list:
 
 ```yaml
@@ -24,6 +29,22 @@ volumes:
     repository's `.duplicacy` directory or pass the credentials in the environment. That is why it is off by
     default. `duplicacy check` lists every chunk, which is slow and can cost money on remote storage, so keep
     `POLLER_INTERVAL` large. The exporter works without the poller; the bundled binary only enables it.
+
+## Which storage is polled
+
+Each repository item takes:
+
+| Key | Meaning |
+|-----|---------|
+| `path` | The initialised repository directory (required) |
+| `storage` | The `storage_target` label, and the storage name passed as `-storage`. `default`, or no `storage`, passes no flag. |
+| `storage_name` | Optional. The storage name for `-storage` when it differs from the label; `storage` then stays only the label. An empty `storage_name` passes no flag. |
+| `snapshot_id` | Optional. Poll one snapshot id instead of all of them. |
+
+!!! note "Upgrading from 0.7.0 or older"
+    Older versions never passed `-storage`, so they always polled the repository's default storage whatever
+    `storage` said. If you used `storage` only as a display label for the default storage, add
+    `"storage_name": ""` to keep that behaviour.
 
 ## What lives where
 
