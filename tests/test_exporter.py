@@ -9,9 +9,8 @@ import pytest
 import sys
 import time
 import threading
-from http.server import HTTPServer
 from pathlib import Path
-from unittest.mock import patch, MagicMock, mock_open
+from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -22,7 +21,6 @@ from duplicacy_exporter import (
     _load_storage_host_map,
     _load_poller_repositories,
     _load_last_timestamp,
-    _save_last_timestamp,
     _parse_size,
     _parse_speed,
     _parse_duration,
@@ -44,13 +42,11 @@ from duplicacy_exporter import (
     RE_BACKUP_SKIPPED,
     RE_SECTION_HEADER,
     RE_META_LINE,
-    registry,
     backup_running,
     backup_speed_bps,
     backup_progress,
     backup_chunks_uploaded,
     backup_chunks_skipped,
-    last_success_ts,
     last_duration,
     last_files_total,
     last_files_new,
@@ -63,7 +59,6 @@ from duplicacy_exporter import (
     last_directories_skipped,
     last_exit_code,
     last_revision,
-    total_bytes_uploaded,
     storage_total_size,
     storage_total_chunks,
     snapshot_revisions,
@@ -74,7 +69,6 @@ from duplicacy_exporter import (
     last_prune_success_ts,
     backups_seen,
     exporter_last_activity_ts,
-    TIMESTAMP_FILE,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1038,6 +1032,7 @@ class _FakeRequest:
     """Simulates a socket request for BaseHTTPRequestHandler."""
     def __init__(self):
         self.data = b""
+        self.sent = b""
 
     def makefile(self, mode, buffering=-1):
         if "r" in mode:
@@ -1045,7 +1040,7 @@ class _FakeRequest:
         return io.BytesIO()
 
     def sendall(self, data):
-        self.data += data
+        self.sent += data
 
 
 class TestMetricsHTTPHandler:
@@ -1064,25 +1059,30 @@ class TestMetricsHTTPHandler:
         client_address = ("127.0.0.1", 9999)
         server = MagicMock()
 
-        handler = MetricsHTTPHandler(req, client_address, server)
-        return handler
+        MetricsHTTPHandler(req, client_address, server)
+        return req.sent
+
+    @staticmethod
+    def _status(response):
+        return int(response.split(b" ", 2)[1])
 
     def test_get_metrics(self):
         """GET /metrics returns 200 with prometheus content."""
-        handler = self._make_handler("GET", "/metrics")
-        # The handler processes during __init__, so we check it didn't error
+        response = self._make_handler("GET", "/metrics")
+        assert self._status(response) == 200
+        assert b"duplicacy_exporter_info" in response
 
     def test_get_health(self):
         """GET /health returns 200."""
-        handler = self._make_handler("GET", "/health")
+        assert self._status(self._make_handler("GET", "/health")) == 200
 
     def test_get_healthz(self):
         """GET /healthz returns 200."""
-        handler = self._make_handler("GET", "/healthz")
+        assert self._status(self._make_handler("GET", "/healthz")) == 200
 
     def test_get_404(self):
         """GET unknown path returns 404."""
-        handler = self._make_handler("GET", "/unknown")
+        assert self._status(self._make_handler("GET", "/unknown")) == 404
 
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     def test_post_webhook(self):
@@ -1098,25 +1098,54 @@ class TestMetricsHTTPHandler:
             "start_time": 0,
             "end_time": 0,
         })
-        handler = self._make_handler("POST", "/webhook", body=payload)
+        response = self._make_handler("POST", "/webhook", body=payload)
         MetricsHTTPHandler.webhook_handler = None
+        assert self._status(response) == 200
 
     def test_post_webhook_invalid_json(self):
         """POST /webhook with invalid JSON."""
         state = BackupState()
         wh = WebhookHandler(state)
         MetricsHTTPHandler.webhook_handler = wh
-        handler = self._make_handler("POST", "/webhook", body="not-json{{{")
+        response = self._make_handler("POST", "/webhook", body="not-json{{{")
         MetricsHTTPHandler.webhook_handler = None
+        assert self._status(response) == 400
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_post_webhook_duplicate_and_invalid(self):
+        MetricsHTTPHandler.webhook_handler = WebhookHandler(BackupState())
+        body = json.dumps({"directory": "/x/httpdup", "computer": "wt", "storage": "",
+                           "result": "Success", "start_time": 10, "end_time": 20})
+        try:
+            first = self._make_handler("POST", "/webhook", body=body)
+            again = self._make_handler("POST", "/webhook", body=body)
+            bad = self._make_handler("POST", "/webhook",
+                                     body=json.dumps({"upload_chunk_size": "many"}))
+        finally:
+            MetricsHTTPHandler.webhook_handler = None
+        assert self._status(first) == 200 and first.endswith(b"OK\n")
+        assert self._status(again) == 200 and b"IGNORED duplicate" in again
+        assert self._status(bad) == 400
+
+    def test_post_webhook_body_too_large(self):
+        MetricsHTTPHandler.webhook_handler = WebhookHandler(BackupState())
+        req = _FakeRequest()
+        req.data = (b"POST /webhook HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 99999999\r\n\r\n")
+        try:
+            MetricsHTTPHandler(req, ("127.0.0.1", 1), MagicMock())
+        finally:
+            MetricsHTTPHandler.webhook_handler = None
+        assert self._status(req.sent) == 413
 
     def test_post_404(self):
         """POST to unknown path returns 404."""
-        handler = self._make_handler("POST", "/unknown")
+        assert self._status(self._make_handler("POST", "/unknown")) == 404
 
     def test_post_webhook_no_handler(self):
         """POST /webhook with no handler set returns 404."""
         MetricsHTTPHandler.webhook_handler = None
-        handler = self._make_handler("POST", "/webhook", body="{}")
+        assert self._status(self._make_handler("POST", "/webhook", body="{}")) == 404
 
     def test_log_message_suppressed(self):
         """log_message is a no-op."""
@@ -1822,7 +1851,7 @@ class TestMain:
 
 
 # =========================================================================
-# _load_last_timestamp / _save_last_timestamp
+# _load_last_timestamp (legacy cursor migration)
 # =========================================================================
 
 class TestTimestampPersistence:
@@ -1842,17 +1871,11 @@ class TestTimestampPersistence:
         with patch("duplicacy_exporter.TIMESTAMP_FILE", str(ts_file)):
             assert _load_last_timestamp() == 0.0
 
-    def test_save_writes_timestamp(self, tmp_path):
+    def test_load_ignores_non_finite(self, tmp_path):
         ts_file = tmp_path / "ts"
+        ts_file.write_text("nan\n")
         with patch("duplicacy_exporter.TIMESTAMP_FILE", str(ts_file)):
-            _save_last_timestamp(9876543210.654321)
-        content = ts_file.read_text().strip()
-        assert float(content) == pytest.approx(9876543210.654321)
-
-    def test_save_handles_oserror(self, tmp_path):
-        """OSError during save is caught and logged, not raised."""
-        with patch("duplicacy_exporter.TIMESTAMP_FILE", "/nonexistent/dir/ts"):
-            _save_last_timestamp(123.0)  # should not raise
+            assert _load_last_timestamp() == 0.0
 
 
 # =========================================================================
@@ -1931,7 +1954,6 @@ class TestTailDockerLogsMocked:
 
         patches = [
             patch("duplicacy_exporter._load_last_timestamp", return_value=last_ts),
-            patch("duplicacy_exporter._save_last_timestamp"),
             patch("socket.socket"),
             patch("http.client.HTTPConnection.request", fake_request),
             patch("http.client.HTTPConnection.getresponse", fake_getresponse),
@@ -2025,37 +2047,15 @@ class TestTailDockerLogsMocked:
 
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     @patch("duplicacy_exporter.REPLAY_HOURS", 1)
-    def test_saves_timestamp_on_new_lines(self):
-        """New log lines with timestamps trigger _save_last_timestamp."""
+    def test_advances_cursor_on_new_lines(self):
+        """New timestamped lines advance the in-memory cursor (saved with the
+        metrics in one checkpoint, never in a file of its own)."""
         state = BackupState()
 
         line = b"2024-03-15T10:30:00.100000000Z some log line\n"
-        frames = _make_docker_frame(1, line)
+        self._run_tail(state, "test-container", _make_docker_frame(1, line))
 
-        saved = []
-        call_count = 0
-
-        def fake_request(self_conn, *args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count > 1:
-                raise ConnectionError("stop-after-one-iteration")
-
-        resp = _FakeDockerResponse(frames)
-
-        with patch("duplicacy_exporter._load_last_timestamp", return_value=0.0), \
-             patch("duplicacy_exporter._save_last_timestamp", side_effect=lambda ts: saved.append(ts)), \
-             patch("socket.socket"), \
-             patch("http.client.HTTPConnection.request", fake_request), \
-             patch("http.client.HTTPConnection.getresponse", lambda *a, **k: resp), \
-             patch("time.sleep", side_effect=KeyboardInterrupt("stop")):
-            try:
-                tail_docker_logs(state, "test-container")
-            except KeyboardInterrupt:
-                pass
-
-        assert len(saved) > 0
-        assert saved[0] > 0
+        assert state.cursor_ns == 1710498600_100000000
 
 
 # =========================================================================
@@ -2454,6 +2454,7 @@ class TestStoragePoller:
             seen_cmds.append(cmd)
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else CHECK_SAMPLE
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):
@@ -2489,6 +2490,7 @@ class TestStoragePoller:
         def fake_run(cmd, **kwargs):
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else "garbage\n"
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):
@@ -2512,6 +2514,7 @@ class TestStoragePoller:
         def fake_run(cmd, **kwargs):
             result = MagicMock()
             result.stdout = LIST_SAMPLE if "list" in cmd else CHECK_SAMPLE
+            result.returncode = 0
             return result
 
         with patch("duplicacy_exporter.subprocess.run", side_effect=fake_run):

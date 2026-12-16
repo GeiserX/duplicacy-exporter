@@ -17,8 +17,11 @@ longer leaves Home Assistant sensors unavailable until the next backup runs
 (issue duplicacy-ha#12).
 """
 
+import contextlib
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -28,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from prometheus_client import (
@@ -58,12 +61,16 @@ MACHINE_NAME = os.getenv("MACHINE_NAME", "")
 SNAPSHOT_ID = os.getenv("SNAPSHOT_ID", "")
 TAILSCALE_DOMAIN = os.getenv("TAILSCALE_DOMAIN", "")
 REPLAY_HOURS = int(os.getenv("REPLAY_HOURS", "25"))
-# Co-located with STATE_FILE under /data on purpose: the log_tail replay-skip
-# guard (this timestamp) and the restored cumulative counters must share the same
-# durability boundary, otherwise a container re-create that keeps /data but drops
-# /tmp would replay already-counted log lines on top of restored totals.
+# Legacy Docker log cursor (before the single checkpoint). Read once to seed the
+# cursor when STATE_FILE has none; the cursor now lives in STATE_FILE, written
+# in the same atomic checkpoint as the counters it produced.
 TIMESTAMP_FILE = os.getenv("TIMESTAMP_FILE", "/data/duplicacy_exporter_last_ts")
 MAX_LOG_BUFFER = int(os.getenv("MAX_LOG_BUFFER", str(1024 * 1024)))  # 1 MB
+# On a Docker reconnect, ask for this many seconds before the saved cursor and
+# drop what was already parsed, so no line at the boundary is lost or doubled.
+DOCKER_RESUME_OVERLAP = int(os.getenv("DOCKER_RESUME_OVERLAP", "5"))
+# How long shutdown waits for each worker thread before the final state write.
+SHUTDOWN_TIMEOUT = float(os.getenv("SHUTDOWN_TIMEOUT", "5"))
 
 # --- Optional storage poller (opt-in, off by default) ---------------------
 # The Duplicacy Web UI webhook cannot carry storage size or revision counts.
@@ -118,6 +125,7 @@ def _load_poller_repositories() -> list:
 
     Each item is an object: {"path": str (required),
                              "storage": str (optional, default "default"),
+                             "storage_name": str (optional),
                              "snapshot_id": str (optional)}.
     Returns [] (with a warning) on invalid JSON or a non-list value.
     """
@@ -405,6 +413,75 @@ PERSISTED_METRICS = {
 }
 
 
+CHECKPOINT_SCHEMA = 2
+
+
+class CheckpointError(ValueError):
+    """The checkpoint file is structurally invalid and must not be applied."""
+
+
+class StopSignal(threading.Event):
+    """A stop event that also runs registered closers when it is set.
+
+    A worker blocked in a socket read cannot poll an event, so it registers a
+    closer that shuts its socket; ``set()`` then unblocks it at once.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._closers = {}
+        self._closers_lock = threading.Lock()
+
+    def on_stop(self, key, closer):
+        with self._closers_lock:
+            self._closers[key] = closer
+        if self.is_set():
+            self._run(closer)
+
+    def forget(self, key):
+        with self._closers_lock:
+            self._closers.pop(key, None)
+
+    def set(self):
+        super().set()
+        with self._closers_lock:
+            closers = list(self._closers.values())
+        for closer in closers:
+            self._run(closer)
+
+    @staticmethod
+    def _run(closer):
+        try:
+            closer()
+        except Exception as exc:  # noqa: BLE001 - shutdown must go on
+            logger.debug("Stop closer failed: %s", exc)
+
+
+def _pause(stop: threading.Event, seconds: float):
+    """Sleep up to ``seconds``, returning early once ``stop`` is set."""
+    # Counted in steps, not against a clock, so a patched ``time.sleep``
+    # (tests) shortens the pause the same way it shortens a plain sleep.
+    left = seconds
+    while left > 0 and not stop.is_set():
+        step = min(0.5, left)
+        time.sleep(step)
+        left -= step
+
+
+def _fsync_directory(directory: str):
+    """Make a rename durable. Best effort: not every platform allows it."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 class MetricsPersistence:
     """Snapshots durable metric values to disk and restores them on startup.
 
@@ -412,18 +489,28 @@ class MetricsPersistence:
     drops them and HA sensors read nothing until the next backup reports
     (issue duplicacy-ha#12). This keeps the last values across restarts.
 
-    ``save()`` writes only when the snapshot actually changed (cheap when idle)
-    and is atomic (temp file + ``os.replace``). An I/O failure logs one
-    actionable line and is retried on the next cycle, so a transient error
-    (a full disk) does not freeze the state file for the rest of the process
-    while the log_tail timestamp file keeps advancing. Never raises.
+    The file is one JSON checkpoint (``schema`` 2): the metric values plus,
+    when a :class:`BackupState` is attached, the Docker log cursor, the parser
+    contexts and the webhook delivery history. All of it is captured under the
+    state lock, so the cursor always matches the counters it produced: a
+    restart replays exactly the lines whose effect was not saved.
+
+    ``save()`` writes only when the checkpoint changed (cheap when idle) and is
+    atomic and durable (temp file, ``fsync``, ``os.replace``, directory
+    ``fsync``). Non-finite values are never written. An I/O failure logs one
+    actionable line and is retried on the next cycle, so a transient error (a
+    full disk) does not freeze the file for the rest of the process. Never
+    raises.
     """
 
-    def __init__(self, path, registry, metrics, interval=PERSIST_INTERVAL):
+    def __init__(self, path, registry, metrics, interval=PERSIST_INTERVAL,
+                 state=None, stop_event=None):
         self.path = path
         self.registry = registry
         self.metrics = metrics  # registry-name -> metric object
         self.interval = interval
+        self.state = state
+        self.stop_event = stop_event or threading.Event()
         self._last_serialized = None
         self._failing = False  # inside a streak of failed writes
         self._stopped = False  # ends run_forever (tests, shutdown)
@@ -439,6 +526,8 @@ class MetricsPersistence:
                 # ``_created`` samples are timestamps, not values -- skip them.
                 if sample.name.endswith("_created"):
                     continue
+                if not math.isfinite(sample.value):
+                    continue
                 records.append({
                     "name": metric.name,
                     "labels": dict(sample.labels),
@@ -446,10 +535,19 @@ class MetricsPersistence:
                 })
         return records
 
+    def checkpoint(self) -> dict:
+        """The whole checkpoint document, captured consistently."""
+        lock = self.state.lock if self.state is not None else contextlib.nullcontext()
+        with lock:
+            doc = {"schema": CHECKPOINT_SCHEMA, "metrics": self.snapshot()}
+            if self.state is not None:
+                doc.update(self.state.checkpoint_state())
+        return doc
+
     def save(self) -> bool:
-        """Atomically persist the snapshot if it changed. Never raises."""
+        """Atomically persist the checkpoint if it changed. Never raises."""
         try:
-            serialized = json.dumps(self.snapshot(), sort_keys=True)
+            serialized = json.dumps(self.checkpoint(), sort_keys=True, allow_nan=False)
             with self._lock:
                 if serialized == self._last_serialized:
                     return False
@@ -459,6 +557,8 @@ class MetricsPersistence:
                 try:
                     with os.fdopen(fd, "w") as handle:
                         handle.write(serialized)
+                        handle.flush()
+                        os.fsync(handle.fileno())
                     os.replace(tmp, self.path)
                 finally:
                     if os.path.exists(tmp):
@@ -466,12 +566,13 @@ class MetricsPersistence:
                             os.unlink(tmp)
                         except OSError:
                             pass
+                _fsync_directory(directory)
                 self._last_serialized = serialized
             if self._failing:
                 self._failing = False
                 logger.info("Metric persistence recovered: %s written again", self.path)
             return True
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not self._failing:
                 self._failing = True
                 logger.warning(
@@ -480,19 +581,49 @@ class MetricsPersistence:
                     self.path, exc, self.interval)
             return False
 
+    @staticmethod
+    def _validate(doc) -> tuple:
+        """Split a loaded checkpoint into (metric records, state part).
+
+        Accepts the legacy schema-1 file (a bare list of records). Raises
+        :class:`CheckpointError` on anything structurally wrong, so a damaged
+        file is ignored as a whole and never half-applied.
+        """
+        if isinstance(doc, list):
+            return doc, None
+        if not isinstance(doc, dict):
+            raise CheckpointError("not a JSON object or list")
+        schema = doc.get("schema")
+        if isinstance(schema, bool) or not isinstance(schema, int):
+            raise CheckpointError("missing or non-integer schema version")
+        if schema != CHECKPOINT_SCHEMA:
+            raise CheckpointError(
+                f"schema {schema} is not supported (this build reads {CHECKPOINT_SCHEMA})")
+        records = doc.get("metrics")
+        if not isinstance(records, list):
+            raise CheckpointError("'metrics' is not a list")
+        return records, doc
+
     def restore(self) -> int:
         """Load and re-apply persisted values. Call ONCE before metrics update."""
         try:
             with open(self.path) as handle:
-                records = json.load(handle)
+                doc = json.load(handle)
         except FileNotFoundError:
             logger.info("No persisted metric state at %s (first run)", self.path)
             return 0
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             logger.warning("Ignoring unreadable metric state %s: %s", self.path, exc)
             return 0
-        if not isinstance(records, list):
-            logger.warning("Metric state %s is not a list; ignoring", self.path)
+        try:
+            records, state_part = self._validate(doc)
+            if self.state is not None and state_part is not None:
+                # Validate the state part fully before touching any metric.
+                apply_state = self.state.prepare_checkpoint_state(state_part)
+            else:
+                apply_state = None
+        except CheckpointError as exc:
+            logger.warning("Ignoring metric state %s: %s", self.path, exc)
             return 0
 
         restored = 0
@@ -501,7 +632,9 @@ class MetricsPersistence:
                 name = record["name"]
                 labels = record.get("labels") or {}
                 value = float(record["value"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if not math.isfinite(value) or not isinstance(labels, dict):
                 continue
             metric = self.metrics.get(name)
             if metric is None:
@@ -517,6 +650,8 @@ class MetricsPersistence:
                 restored += 1
             except (ValueError, TypeError) as exc:
                 logger.warning("Could not restore %s%s: %s", name, labels, exc)
+        if apply_state is not None:
+            apply_state()
         logger.info("Restored %d persisted metric series from %s", restored, self.path)
         return restored
 
@@ -524,8 +659,10 @@ class MetricsPersistence:
         """Background loop: persist changed state every ``interval`` seconds."""
         logger.info("Metric persistence active: %s (every %ds)",
                     self.path, self.interval)
-        while not self._stopped:
-            time.sleep(self.interval)
+        while not self._stopped and not self.stop_event.is_set():
+            _pause(self.stop_event, self.interval)
+            if self.stop_event.is_set():
+                break  # the final write happens in main() after the workers stop
             self.save()
 
 
@@ -543,8 +680,10 @@ RE_CHUNK_LINE = re.compile(
 
 RE_STORAGE_SET = re.compile(r"Storage set to (?P<storage_url>\S+)")
 
+# The path may contain spaces ("/mnt/My Photos"), so match lazily up to the
+# fixed " at revision N completed" tail.
 RE_BACKUP_END = re.compile(
-    r"Backup for (?P<path>\S+) at revision (?P<revision>\d+) completed"
+    r"Backup for (?P<path>.+?) at revision (?P<revision>\d+) completed"
 )
 
 RE_STATS_FILES = re.compile(
@@ -569,8 +708,11 @@ RE_BACKUP_SKIPPED = re.compile(
     r"(?:(?P<files>\d+) files?)? (?:was|were) not included due to access errors"
 )
 
+# Duplicacy's PrettyTime prints "HH:MM:SS", "1 day HH:MM:SS" or
+# "N days HH:MM:SS"; the older "D:HH:MM:SS" form is still accepted.
 RE_STATS_TIME = re.compile(
-    r"Total running time:\s*(?:(?P<days>\d+):)?(?P<hours>\d{2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})"
+    r"Total running time:\s*(?:(?P<days>\d+)(?::|\s+days?\s+))?"
+    r"(?P<hours>\d{2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})"
 )
 
 # Section headers from dual-executor.sh:
@@ -582,7 +724,7 @@ RE_STATS_TIME = re.compile(
 RE_SECTION_HEADER = re.compile(
     r"^---\s*(?P<type>Backup|Prune)\s*"
     r"(?:->\s*)?(?P<direction>Primary|Secondary|Output)"
-    r"(?:\s*\((?P<storage>\w+)\))?\s*---$"
+    r"(?:\s*\((?P<storage>[\w-]+)\))?\s*---$"
 )
 
 # Structured metadata marker (from enhanced dual-executor.sh):
@@ -597,21 +739,50 @@ _PRUNE_COMPLETION_PATTERNS = [
 ]
 
 
+# Docker's RFC3339Nano prefix: up to 9 fractional digits (trailing zeros are
+# trimmed) and a ``Z`` or numeric offset. Python 3.10's ``fromisoformat`` accepts
+# neither nanoseconds nor ``Z``, so the prefix is parsed by hand.
+RE_DOCKER_TS = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})T(?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d{1,9}))?(?P<tz>Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_docker_timestamp_ns(line: str) -> tuple[int, str]:
+    """Like :func:`_parse_docker_timestamp`, but returns integer nanoseconds.
+
+    Integer nanoseconds keep Docker's full precision, so two lines logged in the
+    same microsecond still sort and compare exactly (a float cannot).
+    Returns (0, original_line) when the line has no timestamp prefix.
+    """
+    if len(line) < 20 or line[4] != '-':
+        return 0, line
+    space = line.find(' ')
+    if space < 0:
+        return 0, line
+    m = RE_DOCKER_TS.match(line[:space])
+    if not m:
+        return 0, line
+    tz = m.group("tz")
+    try:
+        dt = datetime.fromisoformat(
+            f"{m.group('date')}T{m.group('time')}{'+00:00' if tz == 'Z' else tz}")
+    except ValueError:
+        return 0, line
+    frac = (m.group("frac") or "").ljust(9, "0")
+    return int(dt.timestamp()) * 1_000_000_000 + int(frac), line[space + 1:]
+
+
 def _parse_docker_timestamp(line: str) -> tuple[float, str]:
     """Parse RFC3339Nano timestamp prefix from Docker log lines (timestamps=true).
 
     Returns (unix_ts, stripped_line). If no timestamp found, returns (0, original_line).
     Docker format: ``2006-01-02T15:04:05.999999999Z <log content>``
     """
-    if len(line) < 20 or line[4] != '-':
+    ts_ns, rest = _parse_docker_timestamp_ns(line)
+    if not ts_ns:
         return 0.0, line
-    try:
-        space = line.index(' ')
-        ts_str = line[:space]
-        dt = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
-        return dt.timestamp(), line[space + 1:]
-    except (ValueError, IndexError):
-        return 0.0, line
+    return ts_ns / 1_000_000_000, rest
 
 
 def _parse_size(value_str: str, unit: str) -> float:
@@ -635,6 +806,104 @@ def _parse_duration(days: str, hours: str, minutes: str, seconds: str) -> float:
 # Backup state tracker
 # ---------------------------------------------------------------------------
 
+# Optional structured run id at the start of a line, e.g. a wrapper that pipes
+# each duplicacy process through ``sed "s/^/[run:$RUN_ID] /"``. Lines that carry
+# one are parsed in their own context, so two backups that write to one log at
+# the same time never mix their revision, stats or skip counts. Untagged lines
+# share the default context, which behaves exactly as before.
+RE_RUN_TAG = re.compile(r"^\[run[:=](?P<run>[A-Za-z0-9_.:@/-]{1,128})\]\s*")
+# Upper bound on live run contexts; the least recently used finished one goes.
+MAX_RUN_CONTEXTS = 64
+# Upper bound on line hashes kept for the newest Docker timestamp.
+MAX_CURSOR_SEEN = 1024
+_META_RUN_KEYS = ("run_id", "run")
+
+
+class RunContext:
+    """Parser state for one backup/prune stream (one run id, or the default).
+
+    ``completed_labels`` freezes the labels of the backup whose completion line
+    was seen last. Duplicacy prints the statistics and the "not included" line
+    AFTER the completion line, so they are attributed to that backup even when
+    another section has started in between.
+    """
+
+    FIELDS = ("machine", "snapshot", "storage_target", "in_backup", "in_prune",
+              "uploaded", "skipped", "completed_labels")
+
+    def __init__(self, run_id: str = "", machine: str = "", snapshot: str = ""):
+        self.run_id = run_id
+        self.machine = machine
+        self.snapshot = snapshot
+        self.storage_target = ""
+        self.in_backup = False
+        self.in_prune = False
+        self.uploaded = 0
+        self.skipped = 0
+        self.completed_labels = None  # tuple | None
+        self.last_used = 0
+
+    def backup_labels(self) -> tuple | None:
+        if not self.snapshot or not self.storage_target or not self.machine:
+            return None
+        return (self.snapshot, self.storage_target, self.machine)
+
+    def prune_labels(self) -> tuple | None:
+        if not self.storage_target or not self.machine:
+            return None
+        return (self.storage_target, self.machine)
+
+    def summary_labels(self) -> tuple | None:
+        """Labels for post-completion lines (stats, skipped entries)."""
+        return self.completed_labels or self.backup_labels()
+
+    def to_dict(self) -> dict:
+        data = {name: getattr(self, name) for name in self.FIELDS}
+        data["completed_labels"] = (
+            list(self.completed_labels) if self.completed_labels else None)
+        data["run_id"] = self.run_id
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RunContext":
+        """Rebuild a context from :meth:`to_dict`. Raises on a malformed record."""
+        if not isinstance(data, dict):
+            raise ValueError("context is not an object")
+        ctx = cls(str(data.get("run_id", "")))
+        for name in ("machine", "snapshot", "storage_target"):
+            value = data.get(name, "")
+            if not isinstance(value, str):
+                raise ValueError(f"context field {name} is not a string")
+            setattr(ctx, name, value)
+        for name in ("in_backup", "in_prune"):
+            value = data.get(name, False)
+            if not isinstance(value, bool):
+                raise ValueError(f"context field {name} is not a boolean")
+            setattr(ctx, name, value)
+        for name in ("uploaded", "skipped"):
+            value = data.get(name, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"context field {name} is not a count")
+            setattr(ctx, name, value)
+        labels = data.get("completed_labels")
+        if labels is not None:
+            if (not isinstance(labels, list) or len(labels) != len(BACKUP_LABELS)
+                    or not all(isinstance(v, str) and v for v in labels)):
+                raise ValueError("context completed_labels is malformed")
+            ctx.completed_labels = tuple(labels)
+        return ctx
+
+
+def _default_context_property(field):
+    def getter(self):
+        return getattr(self.contexts[""], field)
+
+    def setter(self, value):
+        setattr(self.contexts[""], field, value)
+
+    return property(getter, setter)
+
+
 class BackupState:
     """Tracks backup/prune state across log lines with correct label resolution.
 
@@ -642,53 +911,229 @@ class BackupState:
     the "Storage set to" line (storage_target) have been parsed, preventing
     the label-drift problem where stale values from previous sections leaked
     into new metric series.
+
+    State is kept per run context (see :data:`RE_RUN_TAG`): untagged lines use
+    the default context, and each ``[run:<id>]`` gets its own. The attributes
+    ``current_snapshot``, ``current_storage_target``, ``in_backup`` and so on
+    read and write the default context.
     """
 
+    machine = _default_context_property("machine")
+    current_snapshot = _default_context_property("snapshot")
+    current_storage_target = _default_context_property("storage_target")
+    in_backup = _default_context_property("in_backup")
+    in_prune = _default_context_property("in_prune")
+    uploaded_count = _default_context_property("uploaded")
+    skipped_count = _default_context_property("skipped")
+
     def __init__(self):
-        self.lock = threading.Lock()
-        self.machine = MACHINE_NAME
-        self.current_snapshot = SNAPSHOT_ID
-        self.current_storage_target = ""
-        self.in_backup = False
-        self.in_prune = False
-        self.uploaded_count = 0
-        self.skipped_count = 0
+        self.lock = threading.RLock()
+        self.contexts = {"": RunContext("", MACHINE_NAME, SNAPSHOT_ID)}
+        self._use_seq = 0
         self._log_time = 0.0
+        # Docker log cursor: the newest line timestamp parsed (integer ns) and
+        # the hashes of the lines parsed at exactly that timestamp.
+        self.cursor_ns = 0
+        self.cursor_seen = set()
+        # Webhook delivery history per backup series:
+        # "\x1f"-joined labels -> {"end": newest applied end_time, "keys": [...]}
+        self.webhook_history = {}
 
-    def _backup_labels(self) -> tuple | None:
-        sid = self.current_snapshot
-        tgt = self.current_storage_target
-        mach = self.machine
-        if not sid or not tgt or not mach:
-            return None
-        return (sid, tgt, mach)
+    # -- webhook idempotency -------------------------------------------------
 
-    def _prune_labels(self) -> tuple | None:
-        tgt = self.current_storage_target
-        mach = self.machine
-        if not tgt or not mach:
-            return None
-        return (tgt, mach)
+    @staticmethod
+    def _series_key(labels: tuple) -> str:
+        return "\x1f".join(labels)
 
-    def _end_active_backup(self):
+    def webhook_verdict(self, labels: tuple, event_key: str, end_time: float) -> str:
+        """``ok``, ``duplicate`` or ``stale`` for a report. Hold ``self.lock``."""
+        entry = self.webhook_history.get(self._series_key(labels))
+        if entry is None:
+            return "ok"
+        if event_key in entry["keys"]:
+            return "duplicate"
+        if end_time and end_time < entry["end"]:
+            return "stale"
+        return "ok"
+
+    def webhook_record(self, labels: tuple, event_key: str, end_time: float):
+        """Remember an applied report. Hold ``self.lock``."""
+        key = self._series_key(labels)
+        entry = self.webhook_history.pop(key, None) or {"end": 0, "keys": []}
+        entry["end"] = max(entry["end"], end_time or 0)
+        entry["keys"] = (entry["keys"] + [event_key])[-WEBHOOK_DEDUP_KEYS:]
+        self.webhook_history[key] = entry  # re-insert: most recent last
+        while len(self.webhook_history) > MAX_WEBHOOK_SERIES:
+            self.webhook_history.pop(next(iter(self.webhook_history)))
+
+    # -- Docker cursor -------------------------------------------------------
+
+    def process_docker_line(self, raw_line: str) -> bool:
+        """Parse one timestamped Docker log line unless it was already parsed.
+
+        Lines older than the cursor are dropped; a line at exactly the cursor
+        timestamp is dropped when its hash was seen. This makes a reconnect that
+        overlaps already-read log idempotent. Returns True if the line was used.
+        """
+        ts_ns, line = _parse_docker_timestamp_ns(raw_line)
+        with self.lock:
+            if ts_ns:
+                digest = hashlib.blake2b(line.encode("utf-8", "replace"),
+                                         digest_size=8).hexdigest()
+                if ts_ns < self.cursor_ns:
+                    return False
+                if ts_ns == self.cursor_ns and digest in self.cursor_seen:
+                    return False
+            self.process_line(line, log_time=ts_ns / 1_000_000_000 if ts_ns else 0.0)
+            if ts_ns:
+                if ts_ns > self.cursor_ns:
+                    self.cursor_ns = ts_ns
+                    self.cursor_seen = {digest}
+                elif len(self.cursor_seen) < MAX_CURSOR_SEEN:
+                    self.cursor_seen.add(digest)
+            return True
+
+    # -- checkpoint ----------------------------------------------------------
+
+    def checkpoint_state(self) -> dict:
+        """Parser state for the checkpoint. Call with ``self.lock`` held."""
+        return {
+            "cursor": {"docker_ns": self.cursor_ns,
+                       "seen": sorted(self.cursor_seen)},
+            "contexts": [ctx.to_dict() for ctx in self.contexts.values()],
+            "webhook": [
+                {"series": key.split("\x1f"), "end": entry["end"],
+                 "keys": list(entry["keys"])}
+                for key, entry in self.webhook_history.items()
+            ],
+        }
+
+    def prepare_checkpoint_state(self, doc: dict):
+        """Validate the state part of a checkpoint; return a function applying it.
+
+        Raises :class:`CheckpointError` when it is malformed, before anything
+        changes. Missing parts (an older checkpoint) are left at their defaults.
+        """
+        cursor_ns, seen = 0, set()
+        cursor = doc.get("cursor")
+        if cursor is not None:
+            if not isinstance(cursor, dict):
+                raise CheckpointError("'cursor' is not an object")
+            cursor_ns = cursor.get("docker_ns", 0)
+            if isinstance(cursor_ns, bool) or not isinstance(cursor_ns, int) or cursor_ns < 0:
+                raise CheckpointError("'cursor.docker_ns' is not a non-negative integer")
+            raw_seen = cursor.get("seen", [])
+            if (not isinstance(raw_seen, list) or len(raw_seen) > MAX_CURSOR_SEEN
+                    or not all(isinstance(h, str) for h in raw_seen)):
+                raise CheckpointError("'cursor.seen' is malformed")
+            seen = set(raw_seen)
+        contexts = None
+        raw_contexts = doc.get("contexts")
+        if raw_contexts is not None:
+            if not isinstance(raw_contexts, list) or len(raw_contexts) > MAX_RUN_CONTEXTS + 1:
+                raise CheckpointError("'contexts' is malformed")
+            contexts = {}
+            try:
+                for raw in raw_contexts:
+                    ctx = RunContext.from_dict(raw)
+                    contexts[ctx.run_id] = ctx
+            except ValueError as exc:
+                raise CheckpointError(str(exc)) from exc
+            for ctx in contexts.values():
+                # The environment wins over a saved label: a MACHINE_NAME or
+                # SNAPSHOT_ID set since the last run must take effect.
+                if MACHINE_NAME:
+                    ctx.machine = MACHINE_NAME
+                if SNAPSHOT_ID and not ctx.snapshot:
+                    ctx.snapshot = SNAPSHOT_ID
+            contexts.setdefault("", RunContext("", MACHINE_NAME, SNAPSHOT_ID))
+
+        history = None
+        raw_history = doc.get("webhook")
+        if raw_history is not None:
+            if not isinstance(raw_history, list) or len(raw_history) > MAX_WEBHOOK_SERIES:
+                raise CheckpointError("'webhook' is malformed")
+            history = {}
+            for item in raw_history:
+                if not isinstance(item, dict):
+                    raise CheckpointError("'webhook' entry is not an object")
+                series, end, keys = item.get("series"), item.get("end"), item.get("keys")
+                if (not isinstance(series, list) or len(series) != len(BACKUP_LABELS)
+                        or not all(isinstance(v, str) for v in series)):
+                    raise CheckpointError("'webhook' series is malformed")
+                if (isinstance(end, bool) or not isinstance(end, (int, float))
+                        or not math.isfinite(end) or end < 0):
+                    raise CheckpointError("'webhook' end is not a finite time")
+                if (not isinstance(keys, list) or len(keys) > WEBHOOK_DEDUP_KEYS
+                        or not all(isinstance(k, str) for k in keys)):
+                    raise CheckpointError("'webhook' keys are malformed")
+                history[self._series_key(tuple(series))] = {"end": end, "keys": list(keys)}
+
+        def apply():
+            with self.lock:
+                if history is not None:
+                    self.webhook_history = history
+                self.cursor_ns = cursor_ns
+                self.cursor_seen = seen
+                if contexts is not None:
+                    self.contexts = contexts
+            if cursor_ns:
+                logger.info("Restored Docker log cursor %d ns", cursor_ns)
+
+        return apply
+
+    # -- context bookkeeping -------------------------------------------------
+
+    def _context(self, run_id: str) -> RunContext:
+        self._use_seq += 1
+        ctx = self.contexts.get(run_id)
+        if ctx is None:
+            ctx = RunContext(run_id, MACHINE_NAME, SNAPSHOT_ID)
+            self.contexts[run_id] = ctx
+            self._evict_contexts()
+        ctx.last_used = self._use_seq
+        return ctx
+
+    def _evict_contexts(self):
+        while len(self.contexts) > MAX_RUN_CONTEXTS:
+            candidates = [c for c in self.contexts.values() if c.run_id]
+            idle = [c for c in candidates if not c.in_backup and not c.in_prune]
+            victim = min(idle or candidates, key=lambda c: c.last_used)
+            logger.debug("Dropping run context %s (limit %d)",
+                         victim.run_id, MAX_RUN_CONTEXTS)
+            del self.contexts[victim.run_id]
+
+    # -- legacy helpers (default context unless one is given) ----------------
+
+    def _backup_labels(self, ctx: RunContext | None = None) -> tuple | None:
+        return (ctx or self.contexts[""]).backup_labels()
+
+    def _prune_labels(self, ctx: RunContext | None = None) -> tuple | None:
+        return (ctx or self.contexts[""]).prune_labels()
+
+    def _end_active_backup(self, ctx: RunContext | None = None):
         """End backup on section transition (interleaved logs from concurrent runs)."""
-        if self.in_backup:
-            bl = self._backup_labels()
+        ctx = ctx or self.contexts[""]
+        if ctx.in_backup:
+            bl = ctx.backup_labels()
             if bl:
                 logger.warning("Closing active backup %s -> %s (new section arrived before completion)",
                                bl[0], bl[1])
                 backup_running.labels(*bl).set(0)
                 backup_speed_bps.labels(*bl).set(0)
                 backup_progress.labels(*bl).set(0)
-        self.in_backup = False
+        ctx.in_backup = False
 
-    def _end_active_prune(self):
+    def _end_active_prune(self, ctx: RunContext | None = None):
         """End prune section on transition (sets running=0 but not success ts)."""
-        if self.in_prune:
-            pl = self._prune_labels()
+        ctx = ctx or self.contexts[""]
+        if ctx.in_prune:
+            pl = ctx.prune_labels()
             if pl:
                 prune_running.labels(*pl).set(0)
-        self.in_prune = False
+        ctx.in_prune = False
+
+    # -- line processing -----------------------------------------------------
 
     def process_line(self, line: str, log_time: float = 0.0):
         line = line.strip()
@@ -697,25 +1142,40 @@ class BackupState:
         with self.lock:
             self._log_time = log_time or time.time()
             exporter_last_activity_ts.set(self._log_time)
-            self._process_line_inner(line)
+            run_id = ""
+            tag = RE_RUN_TAG.match(line)
+            if tag:
+                run_id = tag.group("run")
+                line = line[tag.end():]
+                if not line:
+                    return
+            self._process_line_inner(line, run_id)
 
-    def _process_line_inner(self, line: str):
-
-        # --- Structured metadata marker ---
+    def _process_line_inner(self, line: str, run_id: str = ""):
+        # --- Structured metadata marker (may name its own run context) ---
         m = RE_META_LINE.match(line)
         if m:
+            pairs = {}
             for kv in m.group("kvpairs").split():
                 if "=" in kv:
                     k, v = kv.split("=", 1)
-                    if k == "snapshot_id":
-                        self.current_snapshot = v
-                    elif k == "storage_target":
-                        self.current_storage_target = v
-                    elif k == "machine":
-                        self.machine = v
-            logger.debug("META: snapshot=%s target=%s",
-                         self.current_snapshot, self.current_storage_target)
+                    pairs[k] = v
+            for key in _META_RUN_KEYS:
+                if pairs.get(key):
+                    run_id = pairs[key]
+                    break
+            ctx = self._context(run_id)
+            if "snapshot_id" in pairs:
+                ctx.snapshot = pairs["snapshot_id"]
+            if "storage_target" in pairs:
+                ctx.storage_target = pairs["storage_target"]
+            if "machine" in pairs:
+                ctx.machine = pairs["machine"]
+            logger.debug("META[%s]: snapshot=%s target=%s",
+                         run_id, ctx.snapshot, ctx.storage_target)
             return
+
+        ctx = self._context(run_id)
 
         # --- Section headers ---
         header = RE_SECTION_HEADER.match(line)
@@ -725,30 +1185,30 @@ class BackupState:
             storage_name = header.group("storage") or ""
 
             if sec_type == "backup":
-                self._end_active_backup()
-                self._end_active_prune()
+                self._end_active_backup(ctx)
+                self._end_active_prune(ctx)
 
-                self.in_backup = True
-                self.in_prune = False
-                self.uploaded_count = 0
-                self.skipped_count = 0
-                self.current_storage_target = ""
+                ctx.in_backup = True
+                ctx.in_prune = False
+                ctx.uploaded = 0
+                ctx.skipped = 0
+                ctx.storage_target = ""
 
                 if storage_name:
                     if direction == "secondary" and storage_name.endswith("C"):
-                        self.current_snapshot = storage_name[:-1]
+                        ctx.snapshot = storage_name[:-1]
                     else:
-                        self.current_snapshot = storage_name
+                        ctx.snapshot = storage_name
 
                 logger.info("Backup section: %s (%s) snapshot=%s",
-                            direction, storage_name, self.current_snapshot)
+                            direction, storage_name, ctx.snapshot)
 
             elif sec_type == "prune":
-                self._end_active_backup()
-                self._end_active_prune()
+                self._end_active_backup(ctx)
+                self._end_active_prune(ctx)
 
-                self.in_prune = True
-                self.current_storage_target = ""
+                ctx.in_prune = True
+                ctx.storage_target = ""
 
                 logger.info("Prune section: %s", direction)
             return
@@ -757,38 +1217,38 @@ class BackupState:
         m = RE_STORAGE_SET.search(line)
         if m:
             raw_url = m.group("storage_url")
-            self.current_storage_target = _extract_storage_target(raw_url)
+            ctx.storage_target = _extract_storage_target(raw_url)
 
-            if self.in_backup:
-                bl = self._backup_labels()
+            if ctx.in_backup:
+                bl = ctx.backup_labels()
                 if bl:
                     backup_running.labels(*bl).set(1)
                     backup_progress.labels(*bl).set(0)
                     backup_speed_bps.labels(*bl).set(0)
                     backup_chunks_uploaded.labels(*bl).set(0)
                     backup_chunks_skipped.labels(*bl).set(0)
-            elif self.in_prune:
-                pl = self._prune_labels()
+            elif ctx.in_prune:
+                pl = ctx.prune_labels()
                 if pl:
                     prune_running.labels(*pl).set(1)
 
             logger.debug("Storage target: %s (from %s)",
-                         self.current_storage_target, raw_url)
+                         ctx.storage_target, raw_url)
             return
 
         # --- Chunk upload/skip (real-time progress) ---
         m = RE_CHUNK_LINE.search(line)
-        if m and self.in_backup:
-            bl = self._backup_labels()
+        if m and ctx.in_backup:
+            bl = ctx.backup_labels()
             if not bl:
                 return
 
             if m.group("action") == "Uploaded":
-                self.uploaded_count += 1
-                backup_chunks_uploaded.labels(*bl).set(self.uploaded_count)
+                ctx.uploaded += 1
+                backup_chunks_uploaded.labels(*bl).set(ctx.uploaded)
             else:
-                self.skipped_count += 1
-                backup_chunks_skipped.labels(*bl).set(self.skipped_count)
+                ctx.skipped += 1
+                backup_chunks_skipped.labels(*bl).set(ctx.skipped)
 
             backup_speed_bps.labels(*bl).set(
                 _parse_speed(m.group("speed"), m.group("speed_unit"))
@@ -802,14 +1262,14 @@ class BackupState:
         m = RE_BACKUP_END.search(line)
         if m:
             backups_seen.inc()
-            bl = self._backup_labels()
+            bl = ctx.backup_labels()
             if not bl:
                 logger.warning(
                     "Backup completed but could not be labelled "
                     "(snapshot_id=%r storage_target=%r machine=%r) - metrics dropped. "
                     "Set SNAPSHOT_ID and MACHINE_NAME, or emit DUPLICACY_META / "
                     "section headers.",
-                    self.current_snapshot, self.current_storage_target, self.machine,
+                    ctx.snapshot, ctx.storage_target, ctx.machine,
                 )
                 return
             revision = int(m.group("revision"))
@@ -823,14 +1283,15 @@ class BackupState:
             # without it skipped nothing.
             last_files_skipped.labels(*bl).set(0)
             last_directories_skipped.labels(*bl).set(0)
-            self.in_backup = False
+            ctx.in_backup = False
+            ctx.completed_labels = bl
             logger.info("Backup completed: %s -> %s rev %d", bl[0], bl[1], revision)
             return
 
         # --- Entries left out (follows the completion line and the stats) ---
         m = RE_BACKUP_SKIPPED.search(line)
         if m and (m.group("files") or m.group("dirs")):
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             files = int(m.group("files") or 0)
@@ -844,7 +1305,7 @@ class BackupState:
         # --- BACKUP_STATS Files ---
         m = RE_STATS_FILES.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             last_files_total.labels(*bl).set(int(m.group("total").replace(",", "")))
@@ -857,7 +1318,7 @@ class BackupState:
         # --- BACKUP_STATS All chunks ---
         m = RE_STATS_CHUNKS.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             uploaded = _parse_size(m.group("uploaded_bytes"), m.group("uploaded_unit"))
@@ -869,7 +1330,7 @@ class BackupState:
         # --- BACKUP_STATS Total running time ---
         m = RE_STATS_TIME.search(line)
         if m:
-            bl = self._backup_labels()
+            bl = ctx.summary_labels()
             if not bl:
                 return
             last_duration.labels(*bl).set(
@@ -879,55 +1340,130 @@ class BackupState:
             return
 
         # --- Backup failure ---
-        if self.in_backup and ("Backup failed" in line or "backup failed" in line):
-            bl = self._backup_labels()
+        if ctx.in_backup and ("Backup failed" in line or "backup failed" in line):
+            bl = ctx.backup_labels()
             if bl:
                 backup_running.labels(*bl).set(0)
                 backup_speed_bps.labels(*bl).set(0)
                 last_exit_code.labels(*bl).set(1)
-            self.in_backup = False
+            ctx.in_backup = False
             logger.warning("Backup failure detected")
             return
 
         # --- Prune completion ---
-        if self.in_prune:
+        if ctx.in_prune:
             lower = line.lower()
             if any(p in lower for p in _PRUNE_COMPLETION_PATTERNS):
-                pl = self._prune_labels()
+                pl = ctx.prune_labels()
                 if pl:
                     prune_running.labels(*pl).set(0)
                     last_prune_success_ts.labels(*pl).set(self._log_time)
-                self.in_prune = False
+                ctx.in_prune = False
                 logger.info("Prune completed: %s", pl)
                 return
 
         # --- Notification line (machine/snapshot, informational fallback) ---
         if "\u2014" in line and "*" in line:
-            self._end_active_prune()
+            self._end_active_prune(ctx)
 
             machine_match = re.search(r"\*(.+?)\*", line)
             snapshot_match = re.search(r"_(.+?)_", line.split("\u2014", 1)[-1])
             if machine_match and not MACHINE_NAME:
-                self.machine = machine_match.group(1)
-            if snapshot_match and not self.in_backup:
-                self.current_snapshot = snapshot_match.group(1)
+                ctx.machine = machine_match.group(1)
+            if snapshot_match and not ctx.in_backup:
+                ctx.snapshot = snapshot_match.group(1)
             logger.debug("Notification: machine=%s snapshot=%s in_backup=%s",
-                         self.machine, self.current_snapshot, self.in_backup)
+                         ctx.machine, ctx.snapshot, ctx.in_backup)
 
 
 # ---------------------------------------------------------------------------
 # Webhook handler (for Duplicacy Web UI report_url)
 # ---------------------------------------------------------------------------
 
+# Largest webhook body accepted; a Web UI report is under 2 KB.
+WEBHOOK_MAX_BODY = 1024 * 1024
+# Delivery keys remembered per backup series, and series remembered in total.
+WEBHOOK_DEDUP_KEYS = 32
+MAX_WEBHOOK_SERIES = 1024
+# An end_time further ahead of this clock than this is not trusted.
+WEBHOOK_MAX_CLOCK_SKEW = 86400
+
+_WEBHOOK_NUMBER_FIELDS = (
+    "start_time", "end_time",
+    "total_files", "new_files", "total_file_size", "new_file_size",
+    "total_chunks", "new_chunks", "total_chunk_size", "new_chunk_size",
+    "total_file_chunks", "new_file_chunks",
+    "total_file_chunk_size", "new_file_chunk_size",
+    "total_metadata_chunks", "new_metadata_chunks",
+    "total_metadata_chunk_size", "new_metadata_chunk_size",
+    "upload_chunk_size", "uploaded_chunk_size",
+    "upload_file_chunk_size", "upload_metadata_chunk_size",
+)
+_WEBHOOK_STRING_FIELDS = (
+    "computer", "directory", "result", "storage", "storage_url",
+    "id", "snapshot_id", "name", "repository_id",
+)
+
+
+class WebhookRejected(ValueError):
+    """The webhook payload is invalid; nothing was changed."""
+
+
+def _validate_webhook_payload(payload) -> dict:
+    """Check every field the exporter reads before any metric changes.
+
+    Returns a copy with ``None`` values dropped. Raises :class:`WebhookRejected`
+    naming the first bad field.
+    """
+    if not isinstance(payload, dict):
+        raise WebhookRejected("payload is not a JSON object")
+    clean = {k: v for k, v in payload.items() if v is not None}
+    for key in _WEBHOOK_NUMBER_FIELDS:
+        if key not in clean:
+            continue
+        value = clean[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise WebhookRejected(f"'{key}' must be a finite non-negative number")
+    for key in _WEBHOOK_STRING_FIELDS:
+        if key in clean and not isinstance(clean[key], str):
+            raise WebhookRejected(f"'{key}' must be a string")
+    start, end = clean.get("start_time", 0), clean.get("end_time", 0)
+    if start and end and end < start:
+        raise WebhookRejected("'end_time' is before 'start_time'")
+    return clean
+
+
 class WebhookHandler:
+    """Applies Duplicacy Web UI reports.
+
+    Reports are idempotent and ordered per backup series: a retried delivery of
+    the same run is dropped (so ``duplicacy_backup_bytes_uploaded_total`` is
+    never counted twice), and a report whose ``end_time`` is older than the
+    newest one already applied is dropped as stale. The delivery history is
+    kept in the :class:`BackupState`, so it is saved in the checkpoint.
+    """
+
     def __init__(self, state: BackupState):
         self.state = state
 
-    def handle(self, payload: dict):
+    @staticmethod
+    def _event_key(payload: dict, start: float, end: float) -> str:
+        if end:
+            return f"t:{start!r}:{end!r}"
+        canonical = json.dumps(payload, sort_keys=True, default=str)
+        return "h:" + hashlib.blake2b(canonical.encode(), digest_size=12).hexdigest()
+
+    def handle(self, payload) -> str:
+        """Apply one report. Returns ``ok``, ``duplicate`` or ``stale``.
+
+        Raises :class:`WebhookRejected` (and changes nothing) when invalid.
+        """
+        payload = _validate_webhook_payload(payload)
         logger.debug("Webhook raw payload: %s", json.dumps(payload, sort_keys=True))
 
-        machine = payload.get("computer", MACHINE_NAME or "unknown")
-        storage = payload.get("storage", payload.get("storage_url", ""))
+        machine = payload.get("computer") or MACHINE_NAME or "unknown"
+        storage = payload.get("storage") or payload.get("storage_url") or ""
         storage_target = _extract_storage_target(storage) if storage else "unknown"
 
         # Duplicacy Web UI's report payload has no "id" field, so the previous
@@ -953,40 +1489,56 @@ class WebhookHandler:
                 "cannot be told apart; got keys=%s", sorted(payload))
 
         result = payload.get("result", "")
-        exit_code = 0 if result.lower() == "success" else 1
-        last_exit_code.labels(*labels).set(exit_code)
-
-        if exit_code == 0:
-            last_success_ts.labels(*labels).set(time.time())
+        success = result.lower() == "success"
 
         start_time = payload.get("start_time", 0)
         end_time = payload.get("end_time", 0)
-        if start_time and end_time:
-            last_duration.labels(*labels).set(end_time - start_time)
-
-        last_files_total.labels(*labels).set(payload.get("total_files", 0))
-        last_files_new.labels(*labels).set(payload.get("new_files", 0))
-        last_chunks_new.labels(*labels).set(payload.get("new_chunks", 0))
+        now = time.time()
+        # A report time we can order by: present, and not absurdly ahead of us.
+        trusted_end = end_time if 0 < end_time <= now + WEBHOOK_MAX_CLOCK_SKEW else 0
+        duration = end_time - start_time if (start_time and end_time) else 0
 
         # The Web UI report field is `upload_chunk_size` (no "d"); accept the
         # historical `uploaded_chunk_size` spelling too for forward/backward safety.
         uploaded = _get_first(payload, "upload_chunk_size", "uploaded_chunk_size")
-        last_bytes_uploaded.labels(*labels).set(uploaded)
-        last_bytes_new.labels(*labels).set(payload.get("new_file_size", 0))
-        last_files_size.labels(*labels).set(_get_first(payload, "total_file_size"))
-        last_chunks_size.labels(*labels).set(_get_first(payload, "total_chunk_size"))
-        if uploaded > 0:
-            total_bytes_uploaded.labels(*labels).inc(uploaded)
+        event_key = self._event_key(payload, start_time, trusted_end)
 
-        duration = end_time - start_time if (start_time and end_time) else 0
-        if duration > 0 and uploaded > 0:
-            backup_speed_bps.labels(*labels).set(uploaded / duration)
+        with self.state.lock:
+            verdict = self.state.webhook_verdict(labels, event_key, trusted_end)
+            if verdict != "ok":
+                logger.info("Webhook %s for %s (end_time=%s): ignored",
+                            verdict, snapshot_id, end_time)
+                return verdict
 
-        backup_running.labels(*labels).set(0)
-        backup_progress.labels(*labels).set(1.0)
+            last_exit_code.labels(*labels).set(0 if success else 1)
+            if success:
+                last_success_ts.labels(*labels).set(trusted_end or now)
+            if start_time and end_time:
+                last_duration.labels(*labels).set(duration)
+
+            last_files_total.labels(*labels).set(payload.get("total_files", 0))
+            last_files_new.labels(*labels).set(payload.get("new_files", 0))
+            last_chunks_new.labels(*labels).set(payload.get("new_chunks", 0))
+            last_bytes_uploaded.labels(*labels).set(uploaded)
+            last_bytes_new.labels(*labels).set(payload.get("new_file_size", 0))
+            last_files_size.labels(*labels).set(_get_first(payload, "total_file_size"))
+            last_chunks_size.labels(*labels).set(_get_first(payload, "total_chunk_size"))
+            if uploaded > 0:
+                total_bytes_uploaded.labels(*labels).inc(uploaded)
+
+            # Average speed of the finished run; 0 when nothing was uploaded,
+            # when the duration is unknown, or when the run failed.
+            speed = uploaded / duration if (success and duration > 0) else 0
+            backup_speed_bps.labels(*labels).set(speed)
+            backup_running.labels(*labels).set(0)
+            # A failed run did not reach 100%.
+            backup_progress.labels(*labels).set(1.0 if success else 0.0)
+
+            self.state.webhook_record(labels, event_key, trusted_end)
 
         logger.info("Webhook: %s result=%s uploaded=%d duration=%ds",
                      snapshot_id, result, uploaded, duration)
+        return "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1081,18 +1633,59 @@ class StoragePoller:
     ``duplicacy_poller_errors_total`` and is logged; the loop never raises out.
     """
 
-    def __init__(self, repositories: list, interval: int = POLLER_INTERVAL):
+    def __init__(self, repositories: list, interval: int = POLLER_INTERVAL,
+                 stop_event=None):
         self.repositories = repositories
         self.interval = interval
         self.machine = MACHINE_NAME or socket.gethostname()
+        self.stop_event = stop_event or threading.Event()
+
+    @staticmethod
+    def _storage_preference(repo: dict) -> tuple:
+        """(display label, duplicacy ``-storage`` name or None) for a repo.
+
+        ``storage`` is both the label and the storage name passed to
+        ``-storage``; ``default`` (or no ``storage``) passes no flag, which is
+        what duplicacy does anyway. ``storage_name``, when present, is the
+        storage name on its own and ``storage`` stays only the label; an empty
+        ``storage_name`` passes no flag (the old, label-only behaviour).
+        """
+        label = repo.get("storage") or "default"
+        if "storage_name" in repo:
+            preference = repo.get("storage_name") or None
+            if not repo.get("storage") and preference:
+                label = preference
+        else:
+            preference = label if label != "default" else None
+        return label, preference
+
+    @staticmethod
+    def _run(cmd: list, path: str) -> str:
+        """Run one duplicacy command; raise unless it exited 0."""
+        proc = subprocess.run(
+            cmd, timeout=POLLER_TIMEOUT, capture_output=True, text=True, cwd=path,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise RuntimeError(
+                f"{' '.join(cmd[1:3])} exited {proc.returncode}"
+                + (f": {detail[-1]}" if detail else ""))
+        return proc.stdout
 
     def _poll_repository(self, repo: dict):
-        """Run list + check for one repo and set its metrics. Raises on failure."""
+        """Run list + check for one repo and set its metrics. Raises on failure.
+
+        Nothing is published unless both commands exited 0 and parsed: a
+        failed ``check`` that still printed a size line must not look fresh.
+        """
         path = repo["path"]
-        storage_target = repo.get("storage", "default")
+        storage_target, preference = self._storage_preference(repo)
 
         list_cmd = [DUPLICACY_BIN, "-log", "list"]
         check_cmd = [DUPLICACY_BIN, "-log", "check", "-tabular", "-stats"]
+        if preference:
+            list_cmd += ["-storage", preference]
+            check_cmd += ["-storage", preference]
         snapshot_id = repo.get("snapshot_id")
         if snapshot_id:
             list_cmd += ["-id", snapshot_id]
@@ -1100,21 +1693,13 @@ class StoragePoller:
         else:
             list_cmd.append("-all")
 
-        list_proc = subprocess.run(
-            list_cmd, timeout=POLLER_TIMEOUT, capture_output=True,
-            text=True, cwd=path,
-        )
-        revisions = _parse_list_output(list_proc.stdout)
+        revisions = _parse_list_output(self._run(list_cmd, path))
+        total_chunks, total_bytes = _parse_check_stats(self._run(check_cmd, path))
+
         for sid, (count, last_rev) in revisions.items():
             sl = (sid, storage_target, self.machine)
             snapshot_revisions.labels(*sl).set(count)
             snapshot_last_revision.labels(*sl).set(last_rev)
-
-        check_proc = subprocess.run(
-            check_cmd, timeout=POLLER_TIMEOUT, capture_output=True,
-            text=True, cwd=path,
-        )
-        total_chunks, total_bytes = _parse_check_stats(check_proc.stdout)
         storage_total_chunks.labels(storage_target, self.machine).set(total_chunks)
         storage_total_size.labels(storage_target, self.machine).set(total_bytes)
 
@@ -1142,9 +1727,59 @@ class StoragePoller:
                     len(self.repositories),
                     "y" if len(self.repositories) == 1 else "ies",
                     self.interval)
-        while True:
+        while not self.stop_event.is_set():
             self.run_once()
-            time.sleep(self.interval)
+            _pause(self.stop_event, self.interval)
+
+
+# ---------------------------------------------------------------------------
+# Readiness (/ready)
+# ---------------------------------------------------------------------------
+
+class Readiness:
+    """What ``/ready`` reports: startup finished and each collector connected.
+
+    ``/health`` stays a pure liveness check. ``/ready`` is 200 once ``main()``
+    has finished starting and every registered collector is connected: the
+    Docker log stream is open, or the log file is open. A connected collector
+    that sees no lines (the nightly backup has not started) is ready; being
+    idle is normal. Webhook mode has no collector to wait for.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self.initialized = False
+            self.components = {}
+
+    def set(self, name: str, ok: bool, detail: str):
+        with self._lock:
+            previous = self.components.get(name)
+            self.components[name] = (ok, detail)
+        if previous is None or previous[0] != ok:
+            logger.log(logging.INFO if ok else logging.WARNING,
+                       "Readiness %s: %s (%s)", name, "ready" if ok else "not ready", detail)
+
+    def mark_initialized(self):
+        with self._lock:
+            self.initialized = True
+
+    def status(self) -> tuple:
+        """(ready, detail lines)."""
+        with self._lock:
+            lines = [] if self.initialized else ["startup: initializing"]
+            ready = self.initialized
+            for name in sorted(self.components):
+                ok, detail = self.components[name]
+                lines.append(f"{name}: {'ok' if ok else 'not ready'} ({detail})")
+                ready = ready and ok
+        return ready, lines
+
+
+READINESS = Readiness()
 
 
 # ---------------------------------------------------------------------------
@@ -1166,29 +1801,50 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"OK\n")
+        elif self.path in ("/ready", "/readyz"):
+            ready, lines = READINESS.status()
+            body = ("READY\n" if ready else "NOT READY\n") + "".join(
+                f"{line}\n" for line in lines)
+            self._reply(200 if ready else 503, body.encode())
         else:
             self.send_response(404)
             self.end_headers()
 
+    def _reply(self, status: int, body: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        if self.path == WEBHOOK_PATH and self.webhook_handler:
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length)
-            try:
-                payload = json.loads(body)
-                self.webhook_handler.handle(payload)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                self.wfile.write(b"OK\n")
-            except (json.JSONDecodeError, Exception) as exc:
-                logger.error("Webhook error: %s", exc)
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(str(exc).encode())
-        else:
+        if self.path != WEBHOOK_PATH or not self.webhook_handler:
             self.send_response(404)
             self.end_headers()
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._reply(400, b"invalid Content-Length\n")
+            return
+        if content_length < 0 or content_length > WEBHOOK_MAX_BODY:
+            self._reply(413 if content_length > 0 else 400, b"bad request size\n")
+            return
+        body = self.rfile.read(content_length)
+        try:
+            payload = json.loads(body)
+            verdict = self.webhook_handler.handle(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError, WebhookRejected) as exc:
+            logger.error("Webhook rejected: %s", exc)
+            self._reply(400, f"{exc}\n".encode())
+            return
+        except Exception as exc:  # noqa: BLE001 - never crash the server
+            logger.exception("Webhook error: %s", exc)
+            self._reply(500, b"internal error\n")
+            return
+        # A duplicate or stale report is answered 200 too: a retry would only
+        # repeat it.
+        self._reply(200, b"OK\n" if verdict == "ok" else f"IGNORED {verdict}\n".encode())
 
     def log_message(self, format, *args):
         pass
@@ -1199,27 +1855,41 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def _load_last_timestamp() -> float:
-    """Load the last-seen log timestamp from the persistence file."""
+    """Read the pre-checkpoint ``TIMESTAMP_FILE`` (migration only).
+
+    Versions before the single checkpoint kept the Docker cursor in its own
+    file. It is read once, when the checkpoint has no cursor yet, and never
+    written again: the cursor now lives in ``STATE_FILE`` with the counters.
+    """
     try:
         with open(TIMESTAMP_FILE, "r") as f:
-            return float(f.read().strip())
-    except (FileNotFoundError, ValueError):
+            value = float(f.read().strip())
+    except (OSError, ValueError):
         return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
 
 
-def _save_last_timestamp(ts: float):
-    """Persist the last-seen log timestamp to disk."""
-    try:
-        with open(TIMESTAMP_FILE, "w") as f:
-            f.write(f"{ts:.6f}\n")
-    except OSError as exc:
-        logger.warning("Could not persist last timestamp: %s", exc)
+def _docker_since(state: BackupState, now: float) -> int:
+    """The ``since`` for a Docker logs request.
+
+    With a cursor: a few seconds before it (the overlap is deduplicated by
+    :meth:`BackupState.process_docker_line`), but never further back than
+    ``REPLAY_HOURS``. Without one: the full ``REPLAY_HOURS`` replay.
+    """
+    floor = int(now) - REPLAY_HOURS * 3600
+    with state.lock:
+        cursor_ns = state.cursor_ns
+    if not cursor_ns:
+        return floor
+    return max(floor, cursor_ns // 1_000_000_000 - DOCKER_RESUME_OVERLAP)
 
 
-def tail_docker_logs(state: BackupState, container_name: str):
+def tail_docker_logs(state: BackupState, container_name: str, stop_event=None):
     """Tail Docker container logs via the Docker Engine API over Unix socket."""
     import http.client
     import socket as _socket
+
+    stop = stop_event if stop_event is not None else StopSignal()
 
     class _UnixConn(http.client.HTTPConnection):
         def __init__(self, sock_path):
@@ -1230,18 +1900,38 @@ def tail_docker_logs(state: BackupState, container_name: str):
             self.sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
             self.sock.connect(self._sock_path)
 
+    def _abort(conn):
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     sock_path = os.getenv("DOCKER_HOST", "/var/run/docker.sock")
     logger.info("Tailing logs from container %s via %s", container_name, sock_path)
 
-    last_ts = _load_last_timestamp()
-    since = int(time.time()) - (REPLAY_HOURS * 3600)
-    if last_ts > 0:
-        logger.info("Resuming from persisted timestamp %.6f (skipping already-counted entries)", last_ts)
-    logger.info("Replaying logs from last %dh (since %d)", REPLAY_HOURS, since)
+    with state.lock:
+        if not state.cursor_ns:
+            legacy = _load_last_timestamp()
+            if legacy > 0:
+                # The old file held microseconds; everything up to the end of
+                # that microsecond was already counted.
+                state.cursor_ns = int(round(legacy * 1_000_000)) * 1000 + 999
+                state.cursor_seen = set()
+        cursor_ns = state.cursor_ns
+    if cursor_ns:
+        logger.info("Resuming from log cursor %d ns (skipping already-counted entries)",
+                    cursor_ns)
+    else:
+        logger.info("Replaying logs from last %dh", REPLAY_HOURS)
 
-    while True:
+    while not stop.is_set():
+        conn = None
         try:
+            since = _docker_since(state, time.time())
             conn = _UnixConn(sock_path)
+            stop.on_stop("docker-logs", lambda c=conn: _abort(c))
             conn.request(
                 "GET",
                 f"/containers/{container_name}/logs"
@@ -1251,9 +1941,10 @@ def tail_docker_logs(state: BackupState, container_name: str):
             if resp.status != 200:
                 body = resp.read().decode(errors="replace")
                 raise RuntimeError(f"Docker API {resp.status}: {body}")
+            READINESS.set("log_tail", True, f"streaming container {container_name}")
 
             buf = b""
-            while True:
+            while not stop.is_set():
                 chunk = resp.read1(4096)
                 if not chunk:
                     break
@@ -1274,27 +1965,37 @@ def tail_docker_logs(state: BackupState, container_name: str):
                     buf = buf[total:]
                     for subline in payload.rstrip("\n").split("\n"):
                         if subline:
-                            log_ts, clean_line = _parse_docker_timestamp(subline)
-                            # H9: skip entries already counted before restart
-                            if last_ts > 0 and log_ts > 0 and log_ts <= last_ts:
-                                continue
-                            state.process_line(clean_line, log_time=log_ts)
-                            if log_ts > 0:
-                                last_ts = log_ts
-                                _save_last_timestamp(last_ts)
+                            state.process_docker_line(subline)
 
-            since = int(time.time())
+            if stop.is_set():
+                break
+            # The stream ended (container stopped or restarted). Reconnect from
+            # the cursor after a short pause instead of spinning.
+            READINESS.set("log_tail", False,
+                          f"log stream of {container_name} ended, reconnecting")
+            _pause(stop, 1)
         except Exception as exc:
+            if stop.is_set():
+                break
+            READINESS.set("log_tail", False, f"Docker log stream error: {exc}")
             logger.warning("Docker log tail error (will retry in 10s): %s", exc)
-            time.sleep(10)
-            since = int(time.time()) - 60
+            _pause(stop, 10)
+        finally:
+            stop.forget("docker-logs")
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+    logger.info("Docker log tailer stopped")
 
 
 # ---------------------------------------------------------------------------
 # Log tail mode: Log file
 # ---------------------------------------------------------------------------
 
-def tail_log_file(state: BackupState, file_path: str):
+def tail_log_file(state: BackupState, file_path: str, stop_event=None):
+    stop = stop_event if stop_event is not None else threading.Event()
     logger.info("Tailing log file: %s", file_path)
     # Where the next open starts reading. None means the end of the file: on
     # the first open we skip history. After a truncation, a rotation or a
@@ -1316,9 +2017,10 @@ def tail_log_file(state: BackupState, file_path: str):
             state.process_line(pending)
             pending = ""
 
-    while True:
+    while not stop.is_set():
         try:
             with open(file_path, "r") as f:
+                READINESS.set("log_tail", True, f"tailing {file_path}")
                 if resume_at is None:
                     f.seek(0, 2)
                 else:
@@ -1329,6 +2031,9 @@ def tail_log_file(state: BackupState, file_path: str):
                     if line:
                         feed(line)
                         continue
+                    if stop.is_set():
+                        flush()
+                        return
                     time.sleep(0.5)
                     try:
                         st = os.stat(file_path)
@@ -1378,12 +2083,15 @@ def tail_log_file(state: BackupState, file_path: str):
         except FileNotFoundError:
             # Whatever appears at the path later is unread content.
             resume_at = 0
+            READINESS.set("log_tail", False, f"{file_path} not found")
             logger.warning("Log file %s not found, retrying in 10s...", file_path)
-            time.sleep(10)
+            _pause(stop, 10)
         except Exception as exc:
             flush()
+            READINESS.set("log_tail", False, f"cannot read {file_path}: {exc}")
             logger.warning("Log file tail error (retrying in 10s): %s", exc)
-            time.sleep(10)
+            _pause(stop, 10)
+    flush()
 
 
 # ---------------------------------------------------------------------------
@@ -1402,40 +2110,49 @@ def main():
         )
 
     state = BackupState()
+    stop = StopSignal()
+    workers = []
 
     # Reload durable metric state BEFORE any thread updates metrics, so /metrics
     # serves the last values immediately on restart (issue duplicacy-ha#12).
+    # The same checkpoint restores the Docker cursor and the parser contexts.
     persistence = None
+    persist_thread = None
     if PERSIST_ENABLED:
         persistence = MetricsPersistence(
-            STATE_FILE, registry, PERSISTED_METRICS, PERSIST_INTERVAL)
+            STATE_FILE, registry, PERSISTED_METRICS, PERSIST_INTERVAL,
+            state=state, stop_event=stop)
         persistence.restore()
         persistence.save()  # write initial state + surface any write error early
         # Always run the loop: a failed write is retried, never given up on.
-        threading.Thread(target=persistence.run_forever, daemon=True).start()
+        persist_thread = threading.Thread(target=persistence.run_forever, daemon=True)
+        persist_thread.start()
 
     if MODE == "log_tail":
+        READINESS.set("log_tail", False, "starting")
         if LOG_FILE:
             tailer = threading.Thread(
-                target=tail_log_file, args=(state, LOG_FILE), daemon=True
+                target=tail_log_file, args=(state, LOG_FILE, stop), daemon=True
             )
         else:
             tailer = threading.Thread(
                 target=tail_docker_logs,
-                args=(state, DOCKER_CONTAINER_NAME),
+                args=(state, DOCKER_CONTAINER_NAME, stop),
                 daemon=True,
             )
         tailer.start()
+        workers.append(tailer)
         logger.info("Log tailer thread started")
 
     if POLLER_ENABLED:
         repositories = _load_poller_repositories()
         if repositories:
-            poller = StoragePoller(repositories, POLLER_INTERVAL)
+            poller = StoragePoller(repositories, POLLER_INTERVAL, stop_event=stop)
             poller_thread = threading.Thread(
                 target=poller.run_forever, daemon=True
             )
             poller_thread.start()
+            workers.append(poller_thread)
             logger.info("Storage poller thread started")
         else:
             logger.warning(
@@ -1456,14 +2173,35 @@ def main():
 
     signal.signal(signal.SIGTERM, _graceful_shutdown)
 
+    READINESS.mark_initialized()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down...")
-        if persistence is not None:
-            persistence.save()
-        server.shutdown()
+    finally:
+        _shutdown(stop, workers, persistence, persist_thread)
+        server.server_close()
 
+
+def _shutdown(stop, workers, persistence, persist_thread):
+    """Stop the workers first, then write the final checkpoint.
+
+    A worker that still parsed lines after the final write would leave the
+    counters and the cursor on disk behind what it counted. Each write is
+    consistent anyway (it is taken under the state lock), so a worker stuck
+    past ``SHUTDOWN_TIMEOUT`` (a poller inside a long ``duplicacy check``)
+    only delays nothing: it is left to die with the process.
+    """
+    stop.set()
+    for worker in workers:
+        worker.join(SHUTDOWN_TIMEOUT)
+        if worker.is_alive() is True:
+            logger.warning("Worker %s did not stop within %.0fs",
+                           getattr(worker, "name", worker), SHUTDOWN_TIMEOUT)
+    if persist_thread is not None:
+        persist_thread.join(SHUTDOWN_TIMEOUT)
+    if persistence is not None:
+        persistence.save()
 
 if __name__ == "__main__":
     main()

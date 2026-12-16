@@ -19,6 +19,15 @@ services:
       # Set MODE=webhook to receive Duplicacy Web UI report_url POSTs
       # - WEBHOOK_PATH=/webhook
 
+      # --- Labels (log_tail mode) ---
+      # The machine label of every backup series. log_tail drops backup
+      # metrics until a machine is known, so set it unless your logs carry
+      # DUPLICACY_META machine=... lines.
+      # - MACHINE_NAME=my-server
+      # Only for a plain `duplicacy backup` log, which has no section header
+      # or DUPLICACY_META line: the snapshot id to label its backups with.
+      # - SNAPSHOT_ID=photos
+
       # --- General ---
       - LISTEN_PORT=9750
       - LOG_LEVEL=INFO

@@ -49,3 +49,10 @@ duplicacy-exporter = "duplicacy_exporter:main"
 
 [tool.setuptools]
 py-modules = ["duplicacy_exporter"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+# Errors and likely bugs only: syntax, imports, undefined and unused names.
+select = ["E4", "E7", "E9", "F"]

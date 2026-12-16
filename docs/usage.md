@@ -10,7 +10,8 @@ the summary of the last finished backup, and the exporter's own health. The full
 |------|--------|-------------|
 | `/metrics` | GET | Prometheus metrics endpoint |
 | `/webhook` | POST | Duplicacy Web UI report endpoint; `WEBHOOK_PATH` changes the path |
-| `/health` | GET | Health check (returns `200 OK`) |
+| `/health` | GET | Liveness: `200 OK` while the process serves HTTP. Use it for a restart probe. |
+| `/ready` | GET | Readiness: `200 READY` once startup has finished and the collector is connected (the Docker log stream or the log file is open), else `503 NOT READY` with the reason on the next lines. A connected collector with no backup running is ready. In `webhook` mode it is ready once started. |
 
 ## A backup in progress
 

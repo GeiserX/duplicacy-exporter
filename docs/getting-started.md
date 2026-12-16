@@ -108,7 +108,7 @@ MODE=webhook STATE_FILE=$HOME/.duplicacy-exporter/state.json duplicacy-exporter
 ```
 
 The console script reads the same environment variables as the image. The default state path is
-`/data/...`, which is not writable outside the container, so point `STATE_FILE` and `TIMESTAMP_FILE`
+`/data/...`, which is not writable outside the container, so point `STATE_FILE`
 somewhere you own, or set `PERSIST_ENABLED=false`. Python 3.10 or newer.
 
 ## Check that it works
