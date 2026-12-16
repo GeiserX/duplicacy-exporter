@@ -9,9 +9,8 @@ import pytest
 import sys
 import time
 import threading
-from http.server import HTTPServer
 from pathlib import Path
-from unittest.mock import patch, MagicMock, mock_open
+from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -44,13 +43,11 @@ from duplicacy_exporter import (
     RE_BACKUP_SKIPPED,
     RE_SECTION_HEADER,
     RE_META_LINE,
-    registry,
     backup_running,
     backup_speed_bps,
     backup_progress,
     backup_chunks_uploaded,
     backup_chunks_skipped,
-    last_success_ts,
     last_duration,
     last_files_total,
     last_files_new,
@@ -63,7 +60,6 @@ from duplicacy_exporter import (
     last_directories_skipped,
     last_exit_code,
     last_revision,
-    total_bytes_uploaded,
     storage_total_size,
     storage_total_chunks,
     snapshot_revisions,
@@ -74,7 +70,6 @@ from duplicacy_exporter import (
     last_prune_success_ts,
     backups_seen,
     exporter_last_activity_ts,
-    TIMESTAMP_FILE,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1038,6 +1033,7 @@ class _FakeRequest:
     """Simulates a socket request for BaseHTTPRequestHandler."""
     def __init__(self):
         self.data = b""
+        self.sent = b""
 
     def makefile(self, mode, buffering=-1):
         if "r" in mode:
@@ -1045,7 +1041,7 @@ class _FakeRequest:
         return io.BytesIO()
 
     def sendall(self, data):
-        self.data += data
+        self.sent += data
 
 
 class TestMetricsHTTPHandler:
@@ -1064,25 +1060,30 @@ class TestMetricsHTTPHandler:
         client_address = ("127.0.0.1", 9999)
         server = MagicMock()
 
-        handler = MetricsHTTPHandler(req, client_address, server)
-        return handler
+        MetricsHTTPHandler(req, client_address, server)
+        return req.sent
+
+    @staticmethod
+    def _status(response):
+        return int(response.split(b" ", 2)[1])
 
     def test_get_metrics(self):
         """GET /metrics returns 200 with prometheus content."""
-        handler = self._make_handler("GET", "/metrics")
-        # The handler processes during __init__, so we check it didn't error
+        response = self._make_handler("GET", "/metrics")
+        assert self._status(response) == 200
+        assert b"duplicacy_exporter_info" in response
 
     def test_get_health(self):
         """GET /health returns 200."""
-        handler = self._make_handler("GET", "/health")
+        assert self._status(self._make_handler("GET", "/health")) == 200
 
     def test_get_healthz(self):
         """GET /healthz returns 200."""
-        handler = self._make_handler("GET", "/healthz")
+        assert self._status(self._make_handler("GET", "/healthz")) == 200
 
     def test_get_404(self):
         """GET unknown path returns 404."""
-        handler = self._make_handler("GET", "/unknown")
+        assert self._status(self._make_handler("GET", "/unknown")) == 404
 
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     def test_post_webhook(self):
@@ -1098,25 +1099,27 @@ class TestMetricsHTTPHandler:
             "start_time": 0,
             "end_time": 0,
         })
-        handler = self._make_handler("POST", "/webhook", body=payload)
+        response = self._make_handler("POST", "/webhook", body=payload)
         MetricsHTTPHandler.webhook_handler = None
+        assert self._status(response) == 200
 
     def test_post_webhook_invalid_json(self):
         """POST /webhook with invalid JSON."""
         state = BackupState()
         wh = WebhookHandler(state)
         MetricsHTTPHandler.webhook_handler = wh
-        handler = self._make_handler("POST", "/webhook", body="not-json{{{")
+        response = self._make_handler("POST", "/webhook", body="not-json{{{")
         MetricsHTTPHandler.webhook_handler = None
+        assert self._status(response) == 400
 
     def test_post_404(self):
         """POST to unknown path returns 404."""
-        handler = self._make_handler("POST", "/unknown")
+        assert self._status(self._make_handler("POST", "/unknown")) == 404
 
     def test_post_webhook_no_handler(self):
         """POST /webhook with no handler set returns 404."""
         MetricsHTTPHandler.webhook_handler = None
-        handler = self._make_handler("POST", "/webhook", body="{}")
+        assert self._status(self._make_handler("POST", "/webhook", body="{}")) == 404
 
     def test_log_message_suppressed(self):
         """log_message is a no-op."""

@@ -13,36 +13,14 @@ scrape_configs:
           instance: "my-server"
 ```
 
-## Example alerting rule
+## Example alerting rules
+
+The rules below are also in
+[`docs/prometheus-alerts.yml`](https://github.com/GeiserX/duplicacy-exporter/blob/main/docs/prometheus-alerts.yml),
+which CI checks with `promtool check rules`.
 
 ```yaml
-groups:
-  - name: duplicacy
-    rules:
-      - alert: DuplicacyBackupFailed
-        expr: duplicacy_backup_last_exit_code != 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Duplicacy backup failed for {{ $labels.snapshot_id }}"
-
-      - alert: DuplicacyBackupStale
-        expr: time() - duplicacy_backup_last_success_timestamp_seconds > 86400
-        for: 1h
-        labels:
-          severity: critical
-        annotations:
-          summary: "No successful Duplicacy backup in 24h for {{ $labels.snapshot_id }}"
-
-      # Duplicacy exits 0 even when it could not read some files, so a backup
-      # with holes looks like a success unless you watch this count.
-      - alert: DuplicacyBackupSkippedFiles
-        expr: duplicacy_backup_last_files_skipped > 0 or duplicacy_backup_last_directories_skipped > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "Duplicacy backup {{ $labels.snapshot_id }} left out {{ $value }} entries (access errors)"
+--8<-- "prometheus-alerts.yml"
 ```
 
 ## Grafana dashboard
