@@ -64,6 +64,6 @@ a run that is no longer in flight. See [Persistence across restarts](configurati
 
 ## The image
 
-`drumsergio/duplicacy-exporter` is `python:3.14-alpine` plus `prometheus_client` and the duplicacy CLI 3.2.5
+`drumsergio/duplicacy-exporter` is `python:3.15-alpine` plus `prometheus_client` and the duplicacy CLI 3.2.5
 binary, which only the optional [storage poller](storage-poller.md) uses. It is about 39 MB compressed, for
 amd64 and arm64, and runs as root by default (the Docker socket needs it; set `user:` if you tail a file).

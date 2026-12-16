@@ -19,9 +19,32 @@ groups:
 
       # Duplicacy exits 0 even when it could not read some files, so a backup
       # with holes looks like a success unless you watch this count.
+      # `+`, not `or`: `or` keeps only the left side when both match, so a
+      # backup that left out files AND directories reported only the files.
       - alert: DuplicacyBackupSkippedFiles
-        expr: duplicacy_backup_last_files_skipped > 0 or duplicacy_backup_last_directories_skipped > 0
+        expr: duplicacy_backup_last_files_skipped + duplicacy_backup_last_directories_skipped > 0
         labels:
           severity: warning
         annotations:
           summary: "Duplicacy backup {{ $labels.snapshot_id }} left out {{ $value }} entries (access errors)"
+
+      # The exporter is down or Prometheus cannot reach it. Match the job name
+      # of your scrape config.
+      - alert: DuplicacyExporterDown
+        expr: up{job="duplicacy"} == 0 or absent(up{job="duplicacy"})
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "duplicacy-exporter is not being scraped"
+
+      # log_tail mode: no Duplicacy log line parsed for two days. Nightly
+      # backups write at least once a day, so silence means the exporter lost
+      # the log (wrong container, rotated file) or the backups stopped.
+      - alert: DuplicacyExporterNoActivity
+        expr: time() - duplicacy_exporter_last_activity_timestamp_seconds > 2 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "duplicacy-exporter has parsed no log line for 2 days"
