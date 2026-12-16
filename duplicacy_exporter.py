@@ -1296,20 +1296,92 @@ def tail_docker_logs(state: BackupState, container_name: str):
 
 def tail_log_file(state: BackupState, file_path: str):
     logger.info("Tailing log file: %s", file_path)
+    # Where the next open starts reading. None means the end of the file: on
+    # the first open we skip history. After a truncation, a rotation or a
+    # missing file, everything at the path is unread, so we start at 0.
+    resume_at = None
+    last_stat_warning = 0.0
+    pending = ""  # a line the writer has not finished yet
+
+    def feed(chunk):
+        nonlocal pending
+        pending += chunk
+        if pending.endswith("\n"):
+            state.process_line(pending)
+            pending = ""
+
+    def flush():
+        nonlocal pending
+        if pending:
+            state.process_line(pending)
+            pending = ""
+
     while True:
         try:
             with open(file_path, "r") as f:
-                f.seek(0, 2)
+                if resume_at is None:
+                    f.seek(0, 2)
+                else:
+                    f.seek(resume_at)
+                resume_at = None
                 while True:
                     line = f.readline()
                     if line:
-                        state.process_line(line)
+                        feed(line)
+                        continue
+                    time.sleep(0.5)
+                    try:
+                        st = os.stat(file_path)
+                    except FileNotFoundError:
+                        reason = "disappeared"
+                    except OSError as exc:
+                        # The open fd still works: keep tailing, and detect
+                        # again when stat works again.
+                        now = time.monotonic()
+                        if now - last_stat_warning >= 60:
+                            last_stat_warning = now
+                            logger.warning(
+                                "Cannot stat %s (%s); rotation detection paused",
+                                file_path, exc,
+                            )
+                        continue
                     else:
-                        time.sleep(0.5)
+                        # Each check is best effort: one that fails is skipped.
+                        try:
+                            rotated = st.st_ino != os.fstat(f.fileno()).st_ino
+                        except (AttributeError, OSError):
+                            rotated = False
+                        try:
+                            truncated = st.st_size < f.tell()
+                        except (AttributeError, OSError):
+                            truncated = False
+                        if rotated:
+                            reason = "rotated"
+                        elif truncated:
+                            reason = "truncated"
+                        else:
+                            continue
+                    if reason != "truncated":
+                        # Read what was written to the old file before it
+                        # was renamed or deleted.
+                        for line in iter(f.readline, ""):
+                            feed(line)
+                    flush()
+                    # Start the new content from byte 0, as `tail -F` does.
+                    # logrotate copytruncate always truncates to 0, so every
+                    # byte now in the file is new. A backup run that starts
+                    # in the same second must keep its section header.
+                    resume_at = 0
+                    logger.info("Log file %s %s, reopening from the start",
+                                file_path, reason)
+                    break
         except FileNotFoundError:
+            # Whatever appears at the path later is unread content.
+            resume_at = 0
             logger.warning("Log file %s not found, retrying in 10s...", file_path)
             time.sleep(10)
         except Exception as exc:
+            flush()
             logger.warning("Log file tail error (retrying in 10s): %s", exc)
             time.sleep(10)
 

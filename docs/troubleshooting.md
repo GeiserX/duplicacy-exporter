@@ -8,6 +8,30 @@ Live progress needs a section header (`--- Backup -> Primary (<id>) ---`) to ope
 before `duplicacy backup` starts. The Web UI reports only when a backup ends, so `webhook` mode never has live
 values.
 
+## Stale metrics after logrotate truncates the log file
+
+In log file mode, logrotate can truncate the log in place (`copytruncate`) or rename it and
+create a new one (create mode). The exporter checks the file every half second. When the file
+shrank, was replaced or is missing, it reads the rest of the old file and then reads the new
+content from its first byte, as `tail -F` does. A backup that starts in the same second as the
+rotation keeps its first lines. Look for `Log file ... truncated, reopening from the start` (or
+`rotated`, or `disappeared`) in the exporter logs.
+
+If metrics still go stale:
+
+- **Mount the folder, not the file.** A Docker bind mount of a single file stays tied to the
+  file that existed when the container started. After a create-mode rotation the container
+  still sees the old, renamed file, and the exporter cannot notice the change. Mount the log
+  folder (`-v /path/to/duplicacy/logs:/logs:ro`), or use `copytruncate`, which keeps the same file.
+- Confirm that the exporter watches the same path that your writer appends to.
+- Make the writer append (`>>`). A writer that overwrites (`>`) keeps its old position after a
+  truncation and fills the file with zero bytes.
+
+A truncation to a size other than 0 re-reads the part that was kept: the exporter cannot tell
+it from new lines. logrotate always truncates to 0, so this happens only after a manual
+`truncate -s <size>`. With `copytruncate`, logrotate itself can lose lines that are written
+between its copy and its truncation.
+
 ## Exporter starts but no metrics appear
 
 - **Log tail mode**: Verify the Docker socket is mounted (`/var/run/docker.sock:/var/run/docker.sock:ro`) and the `DOCKER_CONTAINER_NAME` matches your Duplicacy container exactly.

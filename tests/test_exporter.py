@@ -2,6 +2,9 @@
 
 import io
 import json
+import logging
+import os
+import tempfile
 import pytest
 import sys
 import time
@@ -1144,6 +1147,90 @@ class TestTailDockerLogs:
 # tail_log_file
 # =========================================================================
 
+class _RealFileTailer:
+    """Run tail_log_file on a real file in a thread, and control its polls.
+
+    While ``hold`` is set, the tailer stops inside its next idle stat call
+    until ``release()``. A test can then change the file between two polls
+    in an exact order, without timing races.
+    """
+
+    def __init__(self, path, setup=None):
+        import duplicacy_exporter
+
+        self.path = path
+        self.processed = []
+        self.state = BackupState()
+        original = self.state.process_line
+
+        def recording(line, log_time=0.0):
+            self.processed.append(line)
+            original(line, log_time)
+
+        self.state.process_line = recording
+        self.hold = threading.Event()
+        self.parked = threading.Event()
+        self._go = threading.Event()
+        self._stop = threading.Event()
+        real_sleep, real_stat = time.sleep, os.stat
+
+        def fake_sleep(_seconds):
+            if self._stop.is_set():
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+
+        def gated_stat(p, *args, **kwargs):
+            if p == self.path and self.hold.is_set():
+                self.parked.set()
+                self._go.wait(5)
+                self._go.clear()
+            return real_stat(p, *args, **kwargs)
+
+        self._real_sleep = real_sleep
+        self._patches = [
+            patch("time.sleep", side_effect=fake_sleep),
+            patch("duplicacy_exporter.os.stat", side_effect=gated_stat),
+        ]
+
+        def runner():
+            try:
+                duplicacy_exporter.tail_log_file(self.state, path)
+            except KeyboardInterrupt:
+                pass
+
+        self._thread = threading.Thread(target=runner, daemon=True)
+
+    def __enter__(self):
+        for p in self._patches:
+            p.start()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._go.set()
+        self._thread.join(5)
+        for p in reversed(self._patches):
+            p.stop()
+        assert not self._thread.is_alive(), "tailer thread did not stop"
+
+    def park(self):
+        """Stop the tailer at its next idle poll, before it stats the path."""
+        self.parked.clear()
+        self.hold.set()
+        assert self.parked.wait(5), "tailer never reached its poll"
+
+    def release(self):
+        self.hold.clear()
+        self._go.set()
+
+    def wait_for(self, line):
+        deadline = time.time() + 5
+        while time.time() < deadline and line not in self.processed:
+            self._real_sleep(0.01)
+        assert line in self.processed, f"{line!r} was never processed"
+
+
 class TestTailLogFile:
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     def test_tail_log_file_not_found(self):
@@ -1210,6 +1297,445 @@ class TestTailLogFile:
                     duplicacy_exporter.tail_log_file(state, "/fake/log.txt")
 
         assert state.current_storage_target == "wt"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_reopens_after_truncate(self, caplog):
+        """tail_log_file detects copytruncate-style truncation and keeps tailing."""
+        import duplicacy_exporter
+
+        state = BackupState()
+        processed = []
+        original_process_line = state.process_line
+
+        def counting_process_line(line):
+            processed.append(line)
+            original_process_line(line)
+
+        state.process_line = counting_process_line
+
+        real_sleep = time.sleep
+        stat_polled = threading.Event()
+        real_stat = os.stat
+
+        def marking_stat(p, *args, **kwargs):
+            stat_polled.set()
+            return real_stat(p, *args, **kwargs)
+
+        stop = threading.Event()
+
+        def fake_sleep(seconds):
+            if stop.is_set():
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+
+        def runner():
+            try:
+                duplicacy_exporter.tail_log_file(state, path)
+            except KeyboardInterrupt:
+                pass
+
+        def reopened():
+            return any("reopening" in r.getMessage() for r in caplog.records)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+
+            with caplog.at_level(logging.INFO, logger="duplicacy-exporter"), \
+                    patch("time.sleep", side_effect=fake_sleep), \
+                    patch("duplicacy_exporter.os.stat", side_effect=marking_stat):
+                tailer = threading.Thread(
+                    target=runner,
+                    daemon=True,
+                )
+                tailer.start()
+
+                # Wait until the tailer is parked at EOF (its first stat
+                # happens only after open + seek-to-end).
+                assert stat_polled.wait(5), "tailer never reached its poll loop"
+
+                with open(path, "a") as fh:
+                    fh.write("first line\n")
+                deadline = time.time() + 5
+                while time.time() < deadline and "first line\n" not in processed:
+                    real_sleep(0.01)
+                assert "first line\n" in processed
+
+                # copytruncate: truncate in place; append only after the
+                # reopen so the assert pins the reopen, not a timing race.
+                with open(path, "w") as fh:
+                    fh.truncate(0)
+                deadline = time.time() + 5
+                while time.time() < deadline and not reopened():
+                    real_sleep(0.01)
+                assert reopened(), "truncation was not detected"
+
+                with open(path, "a") as fh:
+                    fh.write("second line\n")
+
+                deadline = time.time() + 5
+                while time.time() < deadline and "second line\n" not in processed:
+                    real_sleep(0.01)
+                assert "second line\n" in processed, (
+                    "tailer went deaf after log truncation"
+                )
+
+                stop.set()
+                tailer.join(5)
+                assert not tailer.is_alive(), "tailer thread did not stop"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_reopens_after_rotate(self):
+        """tail_log_file detects create-mode rotation (inode change) and keeps tailing."""
+        import duplicacy_exporter
+
+        state = BackupState()
+        processed = []
+        original_process_line = state.process_line
+
+        def counting_process_line(line):
+            processed.append(line)
+            original_process_line(line)
+
+        state.process_line = counting_process_line
+
+        real_sleep = time.sleep
+        stat_polled = threading.Event()
+        real_stat = os.stat
+
+        def marking_stat(p, *args, **kwargs):
+            stat_polled.set()
+            return real_stat(p, *args, **kwargs)
+
+        stop = threading.Event()
+
+        def fake_sleep(seconds):
+            if stop.is_set():
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+
+        def runner():
+            try:
+                duplicacy_exporter.tail_log_file(state, path)
+            except KeyboardInterrupt:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+
+            with patch("time.sleep", side_effect=fake_sleep), \
+                    patch("duplicacy_exporter.os.stat", side_effect=marking_stat):
+                tailer = threading.Thread(
+                    target=runner,
+                    daemon=True,
+                )
+                tailer.start()
+
+                # Wait until the tailer is parked at EOF (its first stat
+                # happens only after open + seek-to-end).
+                assert stat_polled.wait(5), "tailer never reached its poll loop"
+
+                with open(path, "a") as fh:
+                    fh.write("first line\n")
+                deadline = time.time() + 5
+                while time.time() < deadline and "first line\n" not in processed:
+                    real_sleep(0.01)
+                assert "first line\n" in processed
+
+                # create-mode rotation: rename away, create an empty
+                # replacement (different inode). Either recovery path ends
+                # parked at the start of the new file; a tailer pinned to the
+                # old inode never sees what follows.
+                os.rename(path, path + ".1")
+                open(path, "w").close()
+                with open(path, "a") as fh:
+                    fh.write("second line\n")
+
+                deadline = time.time() + 5
+                while time.time() < deadline and "second line\n" not in processed:
+                    real_sleep(0.01)
+                assert "second line\n" in processed, (
+                    "tailer stayed pinned to the rotated-away inode"
+                )
+
+                stop.set()
+                tailer.join(5)
+                assert not tailer.is_alive(), "tailer thread did not stop"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_reopens_from_start_after_path_vanishes(self):
+        """Content written into a recreated log file is not skipped."""
+        import duplicacy_exporter
+
+        state = BackupState()
+        processed = []
+        original_process_line = state.process_line
+
+        def counting_process_line(line):
+            processed.append(line)
+            original_process_line(line)
+
+        state.process_line = counting_process_line
+
+        real_sleep = time.sleep
+        real_stat = os.stat
+        parked = threading.Event()
+
+        def marking_stat(p, *args, **kwargs):
+            parked.set()
+            return real_stat(p, *args, **kwargs)
+
+        stop = threading.Event()
+
+        def fake_sleep(seconds):
+            if stop.is_set():
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+
+        def runner():
+            try:
+                duplicacy_exporter.tail_log_file(state, path)
+            except KeyboardInterrupt:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+
+            with patch("time.sleep", side_effect=fake_sleep), \
+                    patch("duplicacy_exporter.os.stat", side_effect=marking_stat):
+                tailer = threading.Thread(target=runner, daemon=True)
+                tailer.start()
+                assert parked.wait(5), "tailer never reached its poll loop"
+
+                with open(path, "a") as fh:
+                    fh.write("first line\n")
+                deadline = time.time() + 5
+                while time.time() < deadline and "first line\n" not in processed:
+                    real_sleep(0.01)
+                assert "first line\n" in processed
+
+                # Keep the path gone for several polls, then recreate it
+                # already containing a line: the tailer must read it, not skip
+                # it at the new file's end.
+                os.rename(path, path + ".old")
+                real_sleep(0.15)
+                with open(path, "w") as fh:
+                    fh.write("after gap\n")
+
+                deadline = time.time() + 5
+                while time.time() < deadline and "after gap\n" not in processed:
+                    real_sleep(0.01)
+                assert "after gap\n" in processed, (
+                    "content of the recreated log file was skipped"
+                )
+
+                stop.set()
+                tailer.join(5)
+                assert not tailer.is_alive(), "tailer thread did not stop"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_stat_error_keeps_tailing_without_replay(self, caplog):
+        """A transient stat error keeps tailing; no reopen, no replay, no loss."""
+        import duplicacy_exporter
+
+        state = BackupState()
+        processed = []
+        original_process_line = state.process_line
+
+        def counting_process_line(line):
+            processed.append(line)
+            original_process_line(line)
+
+        state.process_line = counting_process_line
+
+        real_sleep = time.sleep
+        real_stat = os.stat
+        parked = threading.Event()
+        stat_failed = threading.Event()
+        fail_next_stat = threading.Event()
+
+        def marking_stat(p, *args, **kwargs):
+            parked.set()
+            if fail_next_stat.is_set():
+                fail_next_stat.clear()
+                stat_failed.set()
+                raise PermissionError(13, "transient stat error")
+            return real_stat(p, *args, **kwargs)
+
+        stop = threading.Event()
+
+        def fake_sleep(seconds):
+            if stop.is_set():
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+
+        def runner():
+            try:
+                duplicacy_exporter.tail_log_file(state, path)
+            except KeyboardInterrupt:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+
+            with caplog.at_level(logging.INFO, logger="duplicacy-exporter"), \
+                    patch("time.sleep", side_effect=fake_sleep), \
+                    patch("duplicacy_exporter.os.stat", side_effect=marking_stat):
+                tailer = threading.Thread(
+                    target=runner,
+                    daemon=True,
+                )
+                tailer.start()
+                assert parked.wait(5), "tailer never reached its poll loop"
+
+                with open(path, "a") as fh:
+                    fh.write("first line\n")
+                deadline = time.time() + 5
+                while time.time() < deadline and "first line\n" not in processed:
+                    real_sleep(0.01)
+                assert "first line\n" in processed
+
+                fail_next_stat.set()
+                assert stat_failed.wait(5), "stat error was never injected"
+
+                with open(path, "a") as fh:
+                    fh.write("second line\n")
+                deadline = time.time() + 5
+                while time.time() < deadline and "second line\n" not in processed:
+                    real_sleep(0.01)
+                assert "second line\n" in processed, "tailer stopped after a stat error"
+                assert processed.count("first line\n") == 1, "stat error caused a replay"
+                assert not any(
+                    "reopening" in r.getMessage() for r in caplog.records
+                ), "stat error caused a reopen"
+
+                stop.set()
+                tailer.join(5)
+                assert not tailer.is_alive(), "tailer thread did not stop"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_keeps_lines_written_right_after_copytruncate(self):
+        """A backup that starts in the same second as copytruncate keeps its header."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+            with _RealFileTailer(path) as t:
+                t.park()  # parked at EOF of the empty file
+                t.release()
+                with open(path, "a") as fh:
+                    fh.write("x" * 200 + "\n")
+                t.wait_for("x" * 200 + "\n")
+
+                # copytruncate, then the next run writes its first lines
+                # before the tailer polls again.
+                t.park()
+                with open(path, "r+") as fh:
+                    fh.truncate(0)
+                with open(path, "a") as fh:
+                    fh.write("--- Backup -> Primary (appdata) ---\n")
+                    fh.write("Storage set to s3://bucket\n")
+                t.release()
+
+                t.wait_for("Storage set to s3://bucket\n")
+                assert "--- Backup -> Primary (appdata) ---\n" in t.processed
+                assert t.state.in_backup
+                assert t.state.current_snapshot == "appdata"
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_reads_old_file_to_the_end_after_rename(self):
+        """Lines written to the renamed file before the switch are not lost."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+            with _RealFileTailer(path) as t:
+                t.park()
+                with open(path, "a") as writer:
+                    t.release()
+                    writer.write("first line\n")
+                    writer.flush()
+                    t.wait_for("first line\n")
+
+                    # Rename rotation while the writer still holds the old
+                    # file and finishes its run there.
+                    t.park()
+                    os.rename(path, path + ".1")
+                    open(path, "w").close()
+                    writer.write("Backup for /data at revision 7 completed\n")
+                    writer.flush()
+                    t.release()
+
+                t.wait_for("Backup for /data at revision 7 completed\n")
+                with open(path, "a") as fh:
+                    fh.write("new file line\n")
+                t.wait_for("new file line\n")
+                assert t.processed.count("first line\n") == 1
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_partial_truncate_rereads_from_start(self, caplog):
+        """A same-inode shrink restarts at byte 0, as `tail -F` does.
+
+        stat cannot tell a kept prefix from new writes after a truncate to 0.
+        logrotate always truncates to 0, so the tailer treats every byte left
+        in the file as new. A manual partial truncate re-reads its kept prefix.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+            with caplog.at_level(logging.INFO, logger="duplicacy-exporter"), \
+                    _RealFileTailer(path) as t:
+                t.park()
+                t.release()
+                with open(path, "a") as fh:
+                    fh.write("first line\nsecond line\n")
+                t.wait_for("second line\n")
+
+                t.park()
+                with open(path, "r+") as fh:
+                    fh.truncate(len("first line\n"))
+                t.release()
+
+                with open(path, "a") as fh:
+                    fh.write("third line\n")
+                t.wait_for("third line\n")
+                assert t.processed == [
+                    "first line\n", "second line\n", "first line\n", "third line\n",
+                ]
+                assert any("truncated, reopening from the start" in r.getMessage()
+                           for r in caplog.records)
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_joins_a_line_written_in_two_parts(self):
+        """A line the writer flushes in two parts is processed once, whole."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            open(path, "w").close()
+            with _RealFileTailer(path) as t:
+                t.park()
+                with open(path, "a") as fh:
+                    fh.write("Backup for /data at ")
+                t.release()
+                # Let the tailer read the fragment and go idle at EOF.
+                t.park()
+                with open(path, "a") as fh:
+                    fh.write("revision 7 completed\n")
+                t.release()
+
+                t.wait_for("Backup for /data at revision 7 completed\n")
+                assert "Backup for /data at " not in t.processed
+
+    @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
+    def test_tail_log_file_reads_a_late_file_from_the_start(self):
+        """A log file created after the exporter started is read from byte 0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "duplicacy.log")
+            with _RealFileTailer(path) as t:
+                t._real_sleep(0.05)  # the tailer is waiting for the file
+                with open(path, "w") as fh:
+                    fh.write("--- Backup -> Primary (appdata) ---\n")
+                t.wait_for("--- Backup -> Primary (appdata) ---\n")
 
     @patch("duplicacy_exporter.MACHINE_NAME", "testmachine")
     def test_tail_log_file_generic_exception(self):
