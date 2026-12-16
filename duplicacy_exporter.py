@@ -1,5 +1,5 @@
 """
-Duplicacy Prometheus Exporter v0.7.0
+Duplicacy Prometheus Exporter v0.8.0
 
 Exports real-time and summary backup metrics from Duplicacy CLI or Web UI.
 
@@ -43,7 +43,7 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
 )
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 # ---------------------------------------------------------------------------
 # Configuration
