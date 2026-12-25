@@ -1,5 +1,5 @@
 ---
-title: "Install with Docker Compose or pipx for log tail or webhook"
+title: "Install the exporter with Docker Compose or pipx"
 description: "Deploy with Docker Compose (shared log file, Docker socket, or Web UI webhook) or pipx on Python 3.10+, mount /data for state, and verify /health."
 ---
 
