@@ -1,3 +1,8 @@
+---
+title: "Enable the optional storage poller for size and revisions"
+description: "Run duplicacy list and check on a schedule to export approximate storage size, chunk counts, and snapshot revisions, with per-storage targeting options."
+---
+
 # Storage poller
 
 The Web UI webhook cannot carry storage size or revision counts. The optional

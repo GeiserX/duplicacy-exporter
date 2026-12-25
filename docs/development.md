@@ -1,3 +1,8 @@
+---
+title: "Run from source, pytest suite, Zensical docs, and releases"
+description: "Set up a local Python venv, run pytest against the single-file exporter, build strict Zensical docs with site-check.py, and tag Docker and PyPI releases."
+---
+
 # Development
 
 The exporter is one file, `duplicacy_exporter.py`, with `prometheus_client` as its only runtime dependency.

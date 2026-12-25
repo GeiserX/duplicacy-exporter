@@ -1,3 +1,8 @@
+---
+title: "Install with Docker Compose or pipx for log tail or webhook"
+description: "Deploy with Docker Compose (shared log file, Docker socket, or Web UI webhook) or pipx on Python 3.10+, mount /data for state, and verify /health."
+---
+
 # Getting started
 
 The exporter runs as a Docker container, `drumsergio/duplicacy-exporter` for amd64 and arm64, or as a Python

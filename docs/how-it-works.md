@@ -1,3 +1,8 @@
+---
+title: "Log parsing, concurrent runs, webhooks, and checkpoints"
+description: "How log_tail parses section headers and run tags, replays Docker logs from the STATE_FILE cursor, handles Web UI webhooks, and persists state on shutdown."
+---
+
 # How it works
 
 The exporter has two inputs and one output. The output is `/metrics` on port 9750, which Prometheus scrapes.

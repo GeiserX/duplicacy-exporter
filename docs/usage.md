@@ -1,3 +1,8 @@
+---
+title: "HTTP endpoints, live progress, summaries, and prune metrics"
+description: "Use /metrics, /webhook, /health, and /ready; read live progress in log_tail mode, post-run backup summaries, prune timestamps, and PromQL freshness."
+---
+
 # Usage
 
 Once the exporter runs and Prometheus scrapes it, there are three things to read: a backup in progress,

@@ -1,3 +1,8 @@
+---
+title: "Configure Prometheus scraping, alert rules, and Grafana"
+description: "Add the Prometheus scrape job on port 9750, load alert rules for failed, stale, or skipped backups and exporter health, and import Grafana dashboard 25089."
+---
+
 # Prometheus and Grafana
 
 ## Prometheus configuration

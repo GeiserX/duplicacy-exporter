@@ -1,3 +1,8 @@
+---
+title: "Off-site storage, VPS hosting, Unraid, and uptime alerts"
+description: "Recommended homelab NAS, encrypted cloud backup storage, Linux VPS hosting, and uptime monitoring tools that pair with Duplicacy, plus ways to support."
+---
+
 # Useful tools & discounts
 
 Tools and discounts that pair well with duplicacy-exporter.

@@ -1,3 +1,8 @@
+---
+title: "Fix missing metrics, stalled gauges, logrotate, and 404s"
+description: "Resolve flat live gauges without section headers, logrotate bind-mount issues, missing labels, lost state on restart, Docker socket permissions, and 404s."
+---
+
 # Troubleshooting
 
 ## Summaries appear but the gauge never moves
