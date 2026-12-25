@@ -1,4 +1,6 @@
 ---
+title: "Duplicacy Prometheus exporter: backup metrics for Grafana"
+description: "Prometheus exporter for Duplicacy CLI logs and Web UI webhooks. Track live progress, speed, post-run summaries, alerts, and Grafana dashboard 25089."
 hide:
   - navigation
 ---

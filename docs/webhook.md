@@ -1,3 +1,8 @@
+---
+title: "Duplicacy Web UI webhook JSON payload and validation rules"
+description: "Fields parsed from the Duplicacy Web UI report_url POST, snapshot_id derivation from directory, strict HTTP 400 validation, and duplicate/stale handling."
+---
+
 # Webhook payload
 
 In `webhook` mode the exporter consumes Duplicacy **Web UI's** `report_url` POST.

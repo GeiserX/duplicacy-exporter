@@ -1,3 +1,8 @@
+---
+title: "Related Duplicacy, Prometheus, and Home Assistant projects"
+description: "Companion tools in the Duplicacy ecosystem: duplicacy-container, duplicacy-cli-cron, duplicacy-ha for Home Assistant, duplicacy-mcp, Prometheus, and Grafana."
+---
+
 # Related projects
 
 - [`duplicacy-container`](https://github.com/GeiserX/duplicacy-container) -- Runtime image and Helm chart for the Kubernetes Duplicacy stack

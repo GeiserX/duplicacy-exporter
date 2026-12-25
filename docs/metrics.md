@@ -1,3 +1,8 @@
+---
+title: "Prometheus metrics reference: live, summary, and storage"
+description: "Complete reference for real-time progress, post-run summary, skipped files, prune, diagnostic, and optional storage poller metrics with their labels."
+---
+
 # Metrics
 
 All backup metrics carry labels: `snapshot_id`, `storage_target`, `machine`.

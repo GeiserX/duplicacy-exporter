@@ -1,3 +1,8 @@
+---
+title: "Environment variables, host mapping, and state persistence"
+description: "Reference for MODE, LOG_FILE, DOCKER_CONTAINER_NAME, LISTEN_PORT, STORAGE_HOST_MAP, STATE_FILE persistence across restarts, and storage poller options."
+---
+
 # Configuration
 
 All configuration is done through environment variables:
