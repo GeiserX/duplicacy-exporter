@@ -40,7 +40,7 @@ hide:
 
     ---
 
-    The scrape job, two alert rules for a failed or stale backup, and the dashboard to import.
+    The scrape job, alert rules for failed or stale backups, files a backup skipped and exporter health, and the dashboard to import.
 
 -   :material-format-list-bulleted: **[Metrics](metrics.md)**
 
@@ -115,7 +115,7 @@ flowchart LR
 - It does not run backups, and it never writes to your storage. The optional poller only reads it (`duplicacy list` and `duplicacy check`).
 - It does not show live progress for the Web UI, or for a plain CLI log without section headers. See [Which mode to use](#which-mode-to-use).
 - It does not record prune runs from the Web UI, and no mode reports storage size without the poller.
-- It has no web page of its own beyond `/metrics` and `/health`; Grafana is the screen.
+- It has no web page of its own beyond `/metrics`, `/health` and `/ready`; Grafana is the screen.
 
 ## Privacy
 

@@ -52,6 +52,6 @@ in `log_tail` mode only. Storage size and revision counts need the [storage poll
 ## Dashboards and alerts
 
 The [Grafana dashboard #25089](https://grafana.com/grafana/dashboards/25089), the scrape
-config and two alert rules are on [Prometheus and Grafana](prometheus-grafana.md). The
+config and alert rules are on [Prometheus and Grafana](prometheus-grafana.md). The
 [duplicacy-ha](https://github.com/GeiserX/duplicacy-ha) integration reads the same `/metrics` into Home
 Assistant sensors.

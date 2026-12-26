@@ -27,7 +27,10 @@ pytest tests/
 ```
 
 `tests/test_exporter.py` covers the log parser (every regex, the section headers, `DUPLICACY_META`), the
-webhook handler and the storage poller's output parsing; `tests/test_persistence.py` covers the state file.
+webhook handler and the storage poller's output parsing; `tests/test_persistence.py` covers the state file;
+`tests/test_checkpoint.py`, `tests/test_concurrent_runs.py`, `tests/test_parsing_regressions.py`,
+`tests/test_poller_hardening.py`, `tests/test_ready.py` and `tests/test_webhook_hardening.py` cover
+checkpointing, concurrent runs, parsing regressions, readiness and handler hardening.
 Add a test beside the code you change; a new log line shape gets a regex test with the exact line.
 
 ## Docs
