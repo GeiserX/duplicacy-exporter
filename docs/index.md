@@ -40,7 +40,7 @@ hide:
 
     ---
 
-    The scrape job, alert rules for failed, stale or skipped backups and exporter health, and the dashboard to import.
+    The scrape job, alert rules for failed or stale backups, files a backup skipped and exporter health, and the dashboard to import.
 
 -   :material-format-list-bulleted: **[Metrics](metrics.md)**
 
