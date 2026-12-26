@@ -75,4 +75,4 @@ Storage metrics carry labels `storage_target`, `machine`; snapshot metrics carry
 | `duplicacy_poller_last_success_timestamp_seconds` | Gauge | Unix timestamp of the last fully successful poller cycle |
 | `duplicacy_poller_errors_total` | Counter | Poller errors (missing binary, timeout, or parse failure) across all cycles |
 
-The HTTP endpoints (`/metrics`, `/webhook`, `/health`) are on [Usage](usage.md#endpoints).
+The HTTP endpoints (`/metrics`, `/webhook`, `/health`, `/ready`) are on [Usage](usage.md#endpoints).
